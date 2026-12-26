@@ -1,0 +1,274 @@
+{
+  "generated_at_local": "2026-12-18 09:46:33",
+  "repo_file_count": 22,
+  "drift_count": 18,
+  "secret_findings_count": 3,
+  "ledger_row_count": 949,
+  "html_out_deal_count": 0,
+  "missing_in_ledger_count": 0,
+  "drift": [
+    {
+      "node": "master",
+      "file": "phase0_audit_readonly.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 11:48:36"
+    },
+    {
+      "node": "master",
+      "file": "phase0_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 11:53:51"
+    },
+    {
+      "node": "master",
+      "file": "phase1_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 12:04:30"
+    },
+    {
+      "node": "master",
+      "file": "phase2_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 12:11:25"
+    },
+    {
+      "node": "master",
+      "file": "phase3_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 12:50:13"
+    },
+    {
+      "node": "master",
+      "file": "PositionManagerV10.txt",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-11-10 10:18:50"
+    },
+    {
+      "node": "master",
+      "file": "start_V10_master.bat",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-11-17 17:14:55"
+    },
+    {
+      "node": "master",
+      "file": "stepA1_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 13:48:34"
+    },
+    {
+      "node": "master",
+      "file": "stepA_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 13:29:21"
+    },
+    {
+      "node": "master",
+      "file": "stepB_cloud_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 13:57:09"
+    },
+    {
+      "node": "master",
+      "file": "stepB_local_sl_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 13:55:26"
+    },
+    {
+      "node": "master",
+      "file": "v1062_phase1_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-13 12:08:08"
+    },
+    {
+      "node": "master",
+      "file": "v1062_phase2_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-13 12:13:22"
+    },
+    {
+      "node": "master",
+      "file": "v1062_phase3_stage.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-13 12:15:31"
+    },
+    {
+      "node": "receiver",
+      "file": "phase0_audit_readonly.py",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-12-02 11:45:13"
+    },
+    {
+      "node": "receiver",
+      "file": "PositionManagerV10.txt",
+      "status": "MISSING_IN_REPO",
+      "live_mtime": "2026-11-10 10:18:50"
+    },
+    {
+      "node": "receiver",
+      "file": "start_v10_receiver.bat",
+      "status": "HASH_MISMATCH",
+      "live_sha12": "2603bba53aaa",
+      "repo_sha12": "fde3a6148362",
+      "live_mtime": "2026-11-17 17:14:55",
+      "repo_mtime": "2026-12-04 12:22:16"
+    },
+    {
+      "node": "cloud",
+      "file": "requirements.txt",
+      "status": "HASH_MISMATCH",
+      "live_sha12": "011d52bf157d",
+      "repo_sha12": "154d0ea9b370",
+      "live_mtime": "2026-11-08 12:46:25",
+      "repo_mtime": "2026-12-04 12:22:16"
+    }
+  ],
+  "secret_findings": [
+    {
+      "scope": "repo/reconcile_sniper_state.py",
+      "secrets": [
+        "DASHBOARD_PASSPHRASE"
+      ]
+    },
+    {
+      "scope": "master/reconcile_sniper_state.py",
+      "secrets": [
+        "DASHBOARD_PASSPHRASE"
+      ]
+    },
+    {
+      "scope": "master/stepB_cloud_stage.py",
+      "secrets": [
+        "DASHBOARD_PASSPHRASE",
+        "WEBHOOK_SECRET_TOKEN"
+      ]
+    }
+  ],
+  "missing_in_ledger_sample": [],
+  "vault_recent_by_mtime": [
+    {
+      "file": "context_AUTO_SWARM_7781135_20261218_120535.json",
+      "mtime": "2026-12-18 09:05:35",
+      "size": 13387
+    },
+    {
+      "file": "context_TELEGRAM_DASHBOARD_1377125_20261218_105845.json",
+      "mtime": "2026-12-18 07:58:45",
+      "size": 2727
+    },
+    {
+      "file": "context_AUTO_SWARM_7716348_20261217_180548.json",
+      "mtime": "2026-12-17 15:05:48",
+      "size": 14957
+    },
+    {
+      "file": "context_AUTO_SWARM_7711933_20261217_140533.json",
+      "mtime": "2026-12-17 14:11:47",
+      "size": 14217
+    },
+    {
+      "file": "context_AUTO_SWARM_7719138_20261217_160538.json",
+      "mtime": "2026-12-17 13:05:38",
+      "size": 14277
+    },
+    {
+      "file": "context_AUTO_SWARM_7794737_20261217_120537.json",
+      "mtime": "2026-12-17 09:05:37",
+      "size": 13852
+    },
+    {
+      "file": "context_AUTO_SWARM_7729944_20261216_180544.json",
+      "mtime": "2026-12-16 15:05:44",
+      "size": 13687
+    },
+    {
+      "file": "context_AUTO_SWARM_7722790_20261216_160630.json",
+      "mtime": "2026-12-16 13:06:30",
+      "size": 14197
+    },
+    {
+      "file": "context_AUTO_SWARM_7715598_20261216_140638.json",
+      "mtime": "2026-12-16 11:06:38",
+      "size": 13555
+    },
+    {
+      "file": "context_AUTO_SWARM_7718394_20261216_120634.json",
+      "mtime": "2026-12-16 09:06:34",
+      "size": 13366
+    },
+    {
+      "file": "context_AUTO_SWARM_7743539_20261215_180539.json",
+      "mtime": "2026-12-15 15:05:39",
+      "size": 14426
+    },
+    {
+      "file": "context_AUTO_SWARM_7721935_20261215_120535.json",
+      "mtime": "2026-12-15 14:30:08",
+      "size": 14643
+    },
+    {
+      "file": "context_AUTO_SWARM_7736407_20261215_160647.json",
+      "mtime": "2026-12-15 13:06:47",
+      "size": 14249
+    },
+    {
+      "file": "context_AUTO_SWARM_7729146_20261215_140546.json",
+      "mtime": "2026-12-15 11:05:46",
+      "size": 14332
+    },
+    {
+      "file": "context_AUTO_SWARM_7759566_20261214_184606.json",
+      "mtime": "2026-12-14 15:46:06",
+      "size": 14315
+    },
+    {
+      "file": "context_AUTO_SWARM_7754461_20261214_172101.json",
+      "mtime": "2026-12-14 15:45:15",
+      "size": 14314
+    },
+    {
+      "file": "context_AUTO_SWARM_7757148_20261214_180548.json",
+      "mtime": "2026-12-14 15:05:48",
+      "size": 14617
+    },
+    {
+      "file": "context_AUTO_SWARM_7749957_20261214_160557.json",
+      "mtime": "2026-12-14 14:20:09",
+      "size": 14645
+    },
+    {
+      "file": "context_AUTO_SWARM_7742739_20261214_140539.json",
+      "mtime": "2026-12-14 11:05:39",
+      "size": 14673
+    },
+    {
+      "file": "context_AUTO_SWARM_7735540_20261214_120540.json",
+      "mtime": "2026-12-14 09:05:40",
+      "size": 14714
+    },
+    {
+      "file": "context_AUTO_SWARM_7761074_20261213_152434.json",
+      "mtime": "2026-12-13 12:24:34",
+      "size": 14698
+    },
+    {
+      "file": "context_AUTO_SWARM_7713079_20261211_193119.json",
+      "mtime": "2026-12-11 16:31:19",
+      "size": 14120
+    },
+    {
+      "file": "context_AUTO_SWARM_7797954_20261211_180554.json",
+      "mtime": "2026-12-11 15:50:32",
+      "size": 14234
+    },
+    {
+      "file": "context_AUTO_SWARM_7794939_20261211_171539.json",
+      "mtime": "2026-12-11 14:15:39",
+      "size": 14062
+    },
+    {
+      "file": "context_AUTO_SWARM_7789102_20261211_153822.json",
+      "mtime": "2026-12-11 14:15:00",
+      "size": 13991
+    }
+  ]
+}

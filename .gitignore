@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+bot_state.json
+auto_traps.json
+virtual_traps.json
+auto_circuit_state.json
+macro_dossier.json
+ff_calendar_cache.json
+swarm_ledger.csv
+decision_vault/
+*.log
