@@ -408,3 +408,157 @@ def test_atr_and_pip_normalized_helpers_scale_by_digits(
     assert ir.compute_ladder_min_spacing(eu, eu_atr, defaults=registry.defaults) == Decimal("0.00150")
     # max(0.75 * 0.090 = 0.0675, 20 * 0.01 = 0.200) -> pip floor dominates
     assert ir.compute_ladder_min_spacing(uj, uj_atr, defaults=registry.defaults) == Decimal("0.200")
+
+
+def test_to_decimal_numbers_abc_and_fail_closed_booleans() -> None:
+    import numbers
+
+    class _FakeUint64(numbers.Integral):
+        def __init__(self, v: int) -> None:
+            self._v = int(v)
+
+        def __int__(self) -> int:
+            return self._v
+
+        # Minimal abstract methods required by numbers.Integral
+        def __abs__(self): return abs(self._v)
+        def __add__(self, o): return self._v + int(o)
+        def __and__(self, o): return self._v & int(o)
+        def __ceil__(self): return self._v
+        def __eq__(self, o): return self._v == o
+        def __floor__(self): return self._v
+        def __floordiv__(self, o): return self._v // int(o)
+        def __invert__(self): return ~self._v
+        def __le__(self, o): return self._v <= o
+        def __lshift__(self, o): return self._v << int(o)
+        def __lt__(self, o): return self._v < o
+        def __mod__(self, o): return self._v % int(o)
+        def __mul__(self, o): return self._v * int(o)
+        def __neg__(self): return -self._v
+        def __or__(self, o): return self._v | int(o)
+        def __pos__(self): return +self._v
+        def __pow__(self, e, m=None): return pow(self._v, int(e), m)
+        def __radd__(self, o): return int(o) + self._v
+        def __rand__(self, o): return int(o) & self._v
+        def __rfloordiv__(self, o): return int(o) // self._v
+        def __rlshift__(self, o): return int(o) << self._v
+        def __rmod__(self, o): return int(o) % self._v
+        def __rmul__(self, o): return int(o) * self._v
+        def __ror__(self, o): return int(o) | self._v
+        def __round__(self, n=None): return round(self._v, n)
+        def __rpow__(self, b, m=None): return pow(int(b), self._v, m)
+        def __rrshift__(self, o): return int(o) >> self._v
+        def __rshift__(self, o): return self._v >> int(o)
+        def __rtruediv__(self, o): return int(o) / self._v
+        def __rxor__(self, o): return int(o) ^ self._v
+        def __truediv__(self, o): return self._v / int(o)
+        def __trunc__(self): return self._v
+        def __xor__(self, o): return self._v ^ int(o)
+
+    class _FakeFloat32(numbers.Real):
+        def __init__(self, v: float) -> None:
+            self._v = float(v)
+
+        def __float__(self) -> float:
+            return self._v
+
+        def __abs__(self): return abs(self._v)
+        def __add__(self, o): return self._v + float(o)
+        def __ceil__(self): return int(self._v)
+        def __eq__(self, o): return self._v == o
+        def __floor__(self): return int(self._v)
+        def __floordiv__(self, o): return self._v // float(o)
+        def __le__(self, o): return self._v <= o
+        def __lt__(self, o): return self._v < o
+        def __mod__(self, o): return self._v % float(o)
+        def __mul__(self, o): return self._v * float(o)
+        def __neg__(self): return -self._v
+        def __pos__(self): return +self._v
+        def __pow__(self, e): return self._v ** float(e)
+        def __radd__(self, o): return float(o) + self._v
+        def __rfloordiv__(self, o): return float(o) // self._v
+        def __rmod__(self, o): return float(o) % self._v
+        def __rmul__(self, o): return float(o) * self._v
+        def __round__(self, n=None): return round(self._v, n)
+        def __rpow__(self, b): return float(b) ** self._v
+        def __rtruediv__(self, o): return float(o) / self._v
+        def __truediv__(self, o): return self._v / float(o)
+        def __trunc__(self): return int(self._v)
+
+    FakeNumpyBool1x = type("bool_", (), {"__module__": "numpy"})
+    FakeNumpyBool2x = type("bool", (), {"__module__": "numpy"})
+
+    # Full 64-bit unsigned integer precision preserved without float rounding loss
+    big_u64 = (1 << 63) + 12345
+    assert ir.to_decimal(_FakeUint64(big_u64), field_name="bar.tick_volume") == Decimal(big_u64)
+    assert ir.to_decimal(_FakeFloat32(1.08525), field_name="bar.close") == Decimal("1.08525")
+
+    for bad in (
+        True,
+        False,
+        None,
+        FakeNumpyBool1x(),
+        FakeNumpyBool2x(),
+        _FakeFloat32(float("nan")),
+        _FakeFloat32(float("inf")),
+        _FakeFloat32(float("-inf")),
+    ):
+        with pytest.raises(ValueError):
+            ir.to_decimal(bad, field_name="test_field")
+
+
+def test_to_decimal_live_mt5_numpy_structured_dtype() -> None:
+    np = pytest.importorskip("numpy")
+
+    mt5_dtype = np.dtype(
+        [
+            ("time", "<i8"),
+            ("open", "<f8"),
+            ("high", "<f8"),
+            ("low", "<f8"),
+            ("close", "<f8"),
+            ("tick_volume", "<u8"),
+            ("spread", "<i4"),
+            ("real_volume", "<u8"),
+        ]
+    )
+    rows = [
+        (
+            1735300000 + i * 900,
+            1.08500 + i * 0.0001,
+            1.08620 + i * 0.0001,
+            1.08440 + i * 0.0001,
+            1.08560 + i * 0.0001,
+            1200 + i,
+            12,
+            0,
+        )
+        for i in range(18)
+    ]
+    rates = np.array(rows, dtype=mt5_dtype)
+    bar = rates[-2]
+
+    assert ir.to_decimal(bar["time"], field_name="bar.time") == Decimal(int(bar["time"]))
+    assert ir.to_decimal(bar["tick_volume"], field_name="bar.tick_volume") == Decimal(int(bar["tick_volume"]))
+    assert ir.to_decimal(bar["real_volume"], field_name="bar.real_volume") == Decimal(0)
+    assert ir.to_decimal(bar["spread"], field_name="bar.spread") == Decimal(12)
+    assert ir.to_decimal(np.intc(15), field_name="spread_intc") == Decimal(15)
+    assert ir.to_decimal(bar["high"], field_name="bar.high") > Decimal("1.08")
+    assert ir.to_decimal(np.float32(1.085), field_name="f32") > Decimal("1.08")
+
+    # Closed-bar ATR accepts structured numpy ndarray directly
+    assert ir.compute_atr_decimal(rates, period=14) > Decimal("0")
+
+    # Fail-closed rejections
+    for bad in (
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        np.float64("nan"),
+        np.float64("inf"),
+        np.float64("-inf"),
+        None,
+    ):
+        with pytest.raises(ValueError):
+            ir.to_decimal(bad, field_name="bad_numpy")

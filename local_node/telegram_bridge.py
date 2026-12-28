@@ -21,6 +21,7 @@ from decimal import Decimal
 import json
 import math
 import os
+import re
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -139,6 +140,23 @@ FORBIDDEN_LEGACY_BRAIN_HOST = "mt5-sniper-brain"
 
 MACRO_DOSSIER_LOCK = threading.Lock()
 
+WATCHDOG_QUOTA_BACKOFF_SCHEDULE_SEC: tuple[int, ...] = (900, 1800, 3600)  # 15m -> 30m -> 60m cap
+WATCHDOG_TRANSIENT_BACKOFF_SEC = 300  # 5m backoff for non-quota refresh failures
+
+_WATCHDOG_BACKOFF_LOCK = threading.Lock()
+_WATCHDOG_BACKOFF_STATE: dict[str, Any] = {
+    "consecutive_quota_failures": 0,
+    "cooldown_until": 0.0,
+    "last_reason": "",
+}
+
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token)=)[^&\s\"'<>]+"
+)
+_GOOGLE_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
+_BEARER_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+")
+_QUOTA_ERROR_MARKERS = ("exceeded your current quota", "billing", "quota")
+
 
 # ---------------------------------------------------------------------------
 # 1. Fail-Closed Environment & Model Config Helpers
@@ -171,7 +189,7 @@ def _get_cloud_brain_url() -> str:
         return ""
     if FORBIDDEN_LEGACY_BRAIN_HOST in raw.lower():
         log_error(
-            "[NEXUS] Blocked legacy Gold Cloud Brain URL containing "
+            "Blocked legacy Gold Cloud Brain URL containing "
             f"'{FORBIDDEN_LEGACY_BRAIN_HOST}'; failing closed."
         )
         return ""
@@ -205,7 +223,7 @@ def get_macro_model_config(state: Mapping[str, Any] | None = None) -> tuple[str,
     level = str(raw_level).strip().upper()
     if level not in VALID_THINKING_LEVELS:
         log_warning(
-            f"[NEXUS] Invalid MACRO_THINKING_LEVEL='{level}'; "
+            f"Invalid MACRO_THINKING_LEVEL='{level}'; "
             f"defaulting to '{DEFAULT_MACRO_THINKING_LEVEL}'."
         )
         level = DEFAULT_MACRO_THINKING_LEVEL
@@ -246,7 +264,7 @@ def send_telegram_text(chat_id: str, text: str) -> None:
         try:
             requests.post(url, json={"chat_id": str(chat_id), "text": part}, timeout=15)
         except Exception as exc:
-            log_warning(f"[NEXUS] send_telegram_text notice: {exc}")
+            log_warning(f"send_telegram_text notice: {exc}")
 
 
 def send_telegram_media(chat_id: str, image_path: str, full_text: str) -> None:
@@ -270,7 +288,7 @@ def send_telegram_media(chat_id: str, image_path: str, full_text: str) -> None:
                     timeout=25,
                 )
         except Exception as exc:
-            log_warning(f"[NEXUS] send_telegram_media photo error: {exc}")
+            log_warning(f"send_telegram_media photo error: {exc}")
             send_telegram_text(chat_id, full_text)
             return
 
@@ -294,7 +312,7 @@ def send_telegram_document(chat_id: str, filepath: str, caption: str = "") -> No
                 timeout=25,
             )
     except Exception as exc:
-        log_warning(f"[NEXUS] send_telegram_document notice: {exc}")
+        log_warning(f"send_telegram_document notice: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +373,7 @@ def prepare_chart_and_capture(
         with open(cmd_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(payload_line + "\n")
     except Exception as exc:
-        log_warning(f"[NEXUS] Could not write cmd_screenshot.txt: {exc}")
+        log_warning(f"Could not write cmd_screenshot.txt: {exc}")
         return ""
 
     for _ in range(30):
@@ -507,6 +525,125 @@ def get_active_session_label() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _redact_secret_patterns(text: str) -> str:
+    """Redact API keys, query tokens, and Bearer secrets from error strings."""
+    cleaned = str(text or "")
+    for secret in (_get_gemini_api_key(), _get_telegram_bot_token()):
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _GOOGLE_API_KEY_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    return cleaned
+
+
+def _parse_gemini_http_error(resp: Any) -> dict[str, Any]:
+    """Parse Gemini HTTP error payload into a compact, secret-safe summary."""
+    status_code = int(getattr(resp, "status_code", 0) or 0)
+    raw_text = str(getattr(resp, "text", "") or "")
+    err_obj: dict[str, Any] = {}
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+            err_obj = parsed["error"]
+    except Exception:
+        err_obj = {}
+
+    code = err_obj.get("code", status_code)
+    status = str(err_obj.get("status") or "").strip()
+    raw_msg = str(err_obj.get("message") or raw_text or "").strip()
+    compact_msg = " ".join(_redact_secret_patterns(raw_msg).split())
+    if len(compact_msg) > 400:
+        compact_msg = compact_msg[:397].rstrip() + "..."
+
+    quota_ids: list[str] = []
+    quota_metrics: list[str] = []
+    details = err_obj.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            candidates = [item]
+            violations = item.get("violations")
+            if isinstance(violations, list):
+                candidates.extend(v for v in violations if isinstance(v, dict))
+            for entry in candidates:
+                qid = str(entry.get("quotaId") or "").strip()
+                qmet = str(entry.get("quotaMetric") or "").strip()
+                if qid and qid not in quota_ids:
+                    quota_ids.append(_redact_secret_patterns(qid))
+                if qmet and qmet not in quota_metrics:
+                    quota_metrics.append(_redact_secret_patterns(qmet))
+
+    combined_lower = f"{status} {raw_msg} {raw_text}".lower()
+    is_quota_exhausted = status_code == 429 and (
+        any(marker in combined_lower for marker in _QUOTA_ERROR_MARKERS)
+        or bool(quota_ids)
+        or bool(quota_metrics)
+    )
+
+    parts = [f"code={code}"]
+    if status:
+        parts.append(f"status={status}")
+    if quota_ids:
+        parts.append(f"quotaId={','.join(quota_ids[:3])}")
+    if quota_metrics:
+        parts.append(f"quotaMetric={','.join(quota_metrics[:3])}")
+    if compact_msg:
+        parts.append(f"message={compact_msg}")
+
+    return {
+        "code": code,
+        "status": status,
+        "message": compact_msg,
+        "quota_ids": quota_ids,
+        "quota_metrics": quota_metrics,
+        "is_quota_exhausted": is_quota_exhausted,
+        "summary": " | ".join(parts),
+    }
+
+
+def reset_macro_watchdog_backoff() -> None:
+    """Reset 4H macro watchdog cooldown state (on success or explicit manual retry)."""
+    with _WATCHDOG_BACKOFF_LOCK:
+        _WATCHDOG_BACKOFF_STATE["consecutive_quota_failures"] = 0
+        _WATCHDOG_BACKOFF_STATE["cooldown_until"] = 0.0
+        _WATCHDOG_BACKOFF_STATE["last_reason"] = ""
+
+
+def _record_watchdog_failure(
+    *,
+    quota_exhausted: bool,
+    reason: str,
+    now_ts: float | None = None,
+) -> float:
+    now = time.time() if now_ts is None else float(now_ts)
+    with _WATCHDOG_BACKOFF_LOCK:
+        if quota_exhausted:
+            idx = min(
+                int(_WATCHDOG_BACKOFF_STATE["consecutive_quota_failures"]),
+                len(WATCHDOG_QUOTA_BACKOFF_SCHEDULE_SEC) - 1,
+            )
+            delay = float(WATCHDOG_QUOTA_BACKOFF_SCHEDULE_SEC[idx])
+            _WATCHDOG_BACKOFF_STATE["consecutive_quota_failures"] = (
+                int(_WATCHDOG_BACKOFF_STATE["consecutive_quota_failures"]) + 1
+            )
+        else:
+            delay = float(WATCHDOG_TRANSIENT_BACKOFF_SEC)
+        _WATCHDOG_BACKOFF_STATE["cooldown_until"] = now + delay
+        _WATCHDOG_BACKOFF_STATE["last_reason"] = str(reason)
+        return delay
+
+
+def _is_watchdog_in_cooldown(now_ts: float | None = None) -> tuple[bool, float]:
+    now = time.time() if now_ts is None else float(now_ts)
+    with _WATCHDOG_BACKOFF_LOCK:
+        remaining = float(_WATCHDOG_BACKOFF_STATE["cooldown_until"]) - now
+        if remaining > 0.0:
+            return True, remaining
+        return False, 0.0
+
+
 def _invoke_grounded_gemini(
     prompt: str,
     *,
@@ -523,10 +660,10 @@ def _invoke_grounded_gemini(
     """
     api_key = _get_gemini_api_key()
     if not api_key:
-        log_warning(f"[NEXUS] [{label}] Skipped grounded call: GEMINI_API_KEY unset or redacted.")
+        log_warning(f"[{label}] Skipped grounded call: GEMINI_API_KEY unset or redacted.")
         return {"ok": False, "reason": "MISSING_GEMINI_API_KEY"}
     if requests is None:
-        log_warning(f"[NEXUS] [{label}] Skipped grounded call: requests package unavailable.")
+        log_warning(f"[{label}] Skipped grounded call: requests package unavailable.")
         return {"ok": False, "reason": "REQUESTS_UNAVAILABLE"}
 
     model_name, thinking_level = get_macro_model_config(state)
@@ -546,11 +683,23 @@ def _invoke_grounded_gemini(
         try:
             resp = requests.post(url, json=body, timeout=75)
             if resp.status_code != 200:
-                last_reason = f"HTTP_{resp.status_code}"
-                log_warning(
-                    f"[NEXUS] [{label}] Gemini HTTP {resp.status_code} "
-                    f"on {model_name} (attempt={attempt}): {resp.text[:180]}"
+                err_info = _parse_gemini_http_error(resp)
+                last_reason = (
+                    "HTTP_429_QUOTA_EXHAUSTED"
+                    if err_info["is_quota_exhausted"]
+                    else f"HTTP_{resp.status_code}"
                 )
+                log_warning(
+                    f"[{label}] Gemini HTTP {resp.status_code} "
+                    f"on {model_name} (attempt={attempt}): {err_info['summary']}"
+                )
+                if err_info["is_quota_exhausted"]:
+                    return {
+                        "ok": False,
+                        "reason": last_reason,
+                        "quota_exhausted": True,
+                        "error_summary": err_info["summary"],
+                    }
                 continue
 
             data = resp.json()
@@ -564,7 +713,7 @@ def _invoke_grounded_gemini(
             if not cands:
                 last_reason = "ZERO_CANDIDATES"
                 log_warning(
-                    f"[NEXUS] [{label}] {model_name} returned 0 candidates "
+                    f"[{label}] {model_name} returned 0 candidates "
                     f"(attempt={attempt} | {usage_str})"
                 )
                 continue
@@ -583,21 +732,21 @@ def _invoke_grounded_gemini(
             ).strip()
 
             log_info(
-                f"[NEXUS] [{label}] {model_name} (thinking={thinking_level} | attempt={attempt} | "
+                f"[{label}] {model_name} (thinking={thinking_level} | attempt={attempt} | "
                 f"queries={q_cnt} | chunks={ch_cnt} | finish={finish_reason} | {usage_str} | chars={len(text_out)})"
             )
 
             if finish_reason == "MAX_TOKENS":
                 last_reason = "MAX_TOKENS_REJECTED"
                 log_warning(
-                    f"[NEXUS] [{label}] Rejected truncated response (finishReason=MAX_TOKENS)."
+                    f"[{label}] Rejected truncated response (finishReason=MAX_TOKENS)."
                 )
                 continue
 
             if q_cnt == 0 and ch_cnt == 0:
                 last_reason = "UNGROUNDED_REJECTED"
                 log_warning(
-                    f"[NEXUS] [{label}] Rejected ungrounded response "
+                    f"[{label}] Rejected ungrounded response "
                     "(webSearchQueries=0, groundingChunks=0)."
                 )
                 continue
@@ -605,10 +754,11 @@ def _invoke_grounded_gemini(
             if len(text_out) < min_chars:
                 last_reason = f"SHORT_OUTPUT_{len(text_out)}"
                 log_warning(
-                    f"[NEXUS] [{label}] Rejected short response ({len(text_out)} < {min_chars} chars)."
+                    f"[{label}] Rejected short response ({len(text_out)} < {min_chars} chars)."
                 )
                 continue
 
+            reset_macro_watchdog_backoff()
             clamped = _clamp_words(text_out, max_words)
             return {
                 "ok": True,
@@ -626,7 +776,8 @@ def _invoke_grounded_gemini(
             }
         except Exception as exc:
             last_reason = f"EXCEPTION:{type(exc).__name__}"
-            log_warning(f"[NEXUS] [{label}] Gemini exception (attempt={attempt}): {exc}")
+            safe_exc = _redact_secret_patterns(str(exc))
+            log_warning(f"[{label}] Gemini exception (attempt={attempt}): {safe_exc}")
 
     return {"ok": False, "reason": last_reason}
 
@@ -855,19 +1006,27 @@ def refresh_global_spine(
             }
             atomic_write_json(MACRO_GLOBAL_SPINE_FILE, obj)
             log_success(
-                f"[NEXUS] [GLOBAL_SPINE] Saved verified spine ({obj['word_count']}w | "
+                f"[GLOBAL_SPINE] Saved verified spine ({obj['word_count']}w | "
                 f"queries={obj['grounded_queries']} | chunks={obj['grounded_chunks']} | {obj['usage']})"
             )
             return obj
 
-    if cached:
-        return dict(cached)
-    return {
-        "layer": "GLOBAL_SPINE",
-        "updated_gst": "UNAVAILABLE",
-        "regime_flag": "NORMAL",
-        "summary": "Global Macro Spine unavailable (grounded search required); rely on live Session State & Intermarket rates.",
-    }
+    fallback_obj = (
+        dict(cached)
+        if cached
+        else {
+            "layer": "GLOBAL_SPINE",
+            "updated_gst": "UNAVAILABLE",
+            "regime_flag": "NORMAL",
+            "summary": "Global Macro Spine unavailable (grounded search required); rely on live Session State & Intermarket rates.",
+        }
+    )
+    fallback_obj["_refresh_failed"] = True
+    fallback_obj["_error_reason"] = str(res.get("reason", ""))
+    if res.get("quota_exhausted"):
+        fallback_obj["_quota_exhausted"] = True
+        fallback_obj["_error_summary"] = str(res.get("error_summary", ""))
+    return fallback_obj
 
 
 def refresh_regional_lens(
@@ -943,17 +1102,37 @@ def refresh_regional_lens(
             }
             atomic_write_json(filepath, obj)
             log_success(
-                f"[NEXUS] [LENS:{key}] Saved verified lens ({obj['word_count']}w | "
+                f"[LENS:{key}] Saved verified lens ({obj['word_count']}w | "
                 f"queries={obj['grounded_queries']} | chunks={obj['grounded_chunks']} | {obj['usage']})"
             )
             return obj
 
+    fallback_obj = (
+        dict(cached)
+        if cached
+        else {
+            "layer": key,
+            "updated_gst": "UNAVAILABLE",
+            "summary": f"Regional lens {key} unavailable (grounded search required).",
+        }
+    )
+    fallback_obj["_refresh_failed"] = True
+    fallback_obj["_error_reason"] = str(res.get("reason", ""))
+    if res.get("quota_exhausted"):
+        fallback_obj["_quota_exhausted"] = True
+        fallback_obj["_error_summary"] = str(res.get("error_summary", ""))
+    return fallback_obj
+
+
+def _load_lens_cache_or_unavailable(lens_key: str) -> dict[str, Any]:
+    filepath = MACRO_LENS_FILES.get(lens_key, "")
+    cached = _read_valid_macro_cache(filepath, MIN_LENS_CHARS) if filepath else None
     if cached:
         return dict(cached)
     return {
-        "layer": key,
+        "layer": lens_key,
         "updated_gst": "UNAVAILABLE",
-        "summary": f"Regional lens {key} unavailable (grounded search required).",
+        "summary": f"Regional lens {lens_key} unavailable (grounded search required).",
     }
 
 
@@ -973,20 +1152,38 @@ def refresh_active_macro_layers(
         trigger_source=trigger_source,
         state=state,
     )
+    quota_exhausted = bool(spine.get("_quota_exhausted"))
+    error_summary = str(spine.get("_error_summary", ""))
+    any_failed = bool(spine.get("_refresh_failed"))
+
     lenses: dict[str, dict[str, Any]] = {}
     for lens_key in active_lenses:
-        if lens_key in MACRO_LENS_FILES:
-            lenses[lens_key] = refresh_regional_lens(
-                lens_key,
-                force=force,
-                news_note=news_note,
-                trigger_source=trigger_source,
-                state=state,
-            )
+        if lens_key not in MACRO_LENS_FILES:
+            continue
+        if quota_exhausted:
+            lenses[lens_key] = _load_lens_cache_or_unavailable(lens_key)
+            continue
+        lens_obj = refresh_regional_lens(
+            lens_key,
+            force=force,
+            news_note=news_note,
+            trigger_source=trigger_source,
+            state=state,
+        )
+        lenses[lens_key] = lens_obj
+        if lens_obj.get("_refresh_failed"):
+            any_failed = True
+        if lens_obj.get("_quota_exhausted"):
+            quota_exhausted = True
+            error_summary = str(lens_obj.get("_error_summary", ""))
+
     return {
         "global_spine": spine,
         "active_lenses": active_lenses,
         "lenses": lenses,
+        "ok": not any_failed,
+        "quota_exhausted": quota_exhausted,
+        "error_summary": error_summary,
     }
 
 
@@ -1006,6 +1203,7 @@ def assemble_macro_context_for_symbol(
         trigger_source=trigger_source,
         state=state,
     )
+    quota_exhausted = bool(spine.get("_quota_exhausted"))
     lens_objs: dict[str, dict[str, Any]] = {}
     blocks = [
         f"[GLOBAL_SPINE (Updated {spine.get('updated_gst', 'N/A')} | "
@@ -1017,13 +1215,18 @@ def assemble_macro_context_for_symbol(
     for lens_key in cfg.macro_lenses:
         if lens_key not in MACRO_LENS_FILES:
             continue
-        lens_obj = refresh_regional_lens(
-            lens_key,
-            force=force,
-            news_note=news_note,
-            trigger_source=trigger_source,
-            state=state,
-        )
+        if quota_exhausted:
+            lens_obj = _load_lens_cache_or_unavailable(lens_key)
+        else:
+            lens_obj = refresh_regional_lens(
+                lens_key,
+                force=force,
+                news_note=news_note,
+                trigger_source=trigger_source,
+                state=state,
+            )
+            if lens_obj.get("_quota_exhausted"):
+                quota_exhausted = True
         lens_objs[lens_key] = lens_obj
         blocks.append(
             f"[{lens_key} (Updated {lens_obj.get('updated_gst', 'N/A')} | "
@@ -1036,6 +1239,7 @@ def assemble_macro_context_for_symbol(
         "global_spine": spine,
         "lens_keys": list(lens_objs.keys()),
         "lenses": lens_objs,
+        "quota_exhausted": quota_exhausted,
     }
 
 
@@ -1096,38 +1300,82 @@ def run_gemini_macro_agent(
     return brief
 
 
+def run_macro_watchdog_tick(
+    *,
+    now_gst: datetime.datetime | None = None,
+    now_ts: float | None = None,
+) -> str:
+    """Execute one 4H watchdog check with exponential cooldown on quota/billing 429s."""
+    gst = now_gst if now_gst is not None else get_now_gst()
+    if not (gst.weekday() < 5 and (8 <= gst.hour <= 22)):
+        return "OUTSIDE_HOURS"
+
+    registry = get_instrument_registry()
+    active_lenses = registry.get_active_macro_lenses()
+    spine_ok = _is_cache_fresh(
+        _read_valid_macro_cache(MACRO_GLOBAL_SPINE_FILE, MIN_SPINE_CHARS)
+    )
+    lenses_ok = all(
+        _is_cache_fresh(_read_valid_macro_cache(MACRO_LENS_FILES[lk], MIN_LENS_CHARS))
+        for lk in active_lenses
+        if lk in MACRO_LENS_FILES
+    )
+    if spine_ok and lenses_ok:
+        return "FRESH"
+
+    in_cooldown, _remaining = _is_watchdog_in_cooldown(now_ts=now_ts)
+    if in_cooldown:
+        return "COOLDOWN"
+
+    log_info("[4H WATCHDOG] Refreshing Global Spine & active regional lenses...")
+    bundle = refresh_active_macro_layers(
+        force=True,
+        trigger_source="AUTO_4H_WATCHDOG",
+    )
+    if bundle.get("quota_exhausted"):
+        delay = _record_watchdog_failure(
+            quota_exhausted=True,
+            reason="HTTP_429_QUOTA_EXHAUSTED",
+            now_ts=now_ts,
+        )
+        mins = max(1, int(round(delay / 60.0)))
+        err_summary = bundle.get("error_summary") or "HTTP 429 quota/billing exhausted"
+        log_warning(
+            f"[4H WATCHDOG] Quota/billing exhausted — pausing auto-refresh for {mins}m ({err_summary})"
+        )
+        return "QUOTA_COOLDOWN"
+
+    if not bundle.get("ok", True):
+        delay = _record_watchdog_failure(
+            quota_exhausted=False,
+            reason="REFRESH_INCOMPLETE",
+            now_ts=now_ts,
+        )
+        mins = max(1, int(round(delay / 60.0)))
+        log_warning(
+            f"[4H WATCHDOG] Macro refresh incomplete — backing off {mins}m before retry."
+        )
+        return "ERROR_COOLDOWN"
+
+    reset_macro_watchdog_backoff()
+    brief = format_consolidated_4h_desk_brief(
+        bundle,
+        trigger_source="AUTO_4H_WATCHDOG",
+    )
+    chat_id = _get_telegram_chat_id()
+    if chat_id:
+        send_telegram_text(chat_id, brief)
+    return "REFRESHED"
+
+
 def _nexus_background_macro_watchdog() -> None:
     """Mon-Fri 08:00-22:00 GST 4H watchdog pushing ONE consolidated `[NEXUS 4H DESK BRIEF]`."""
     time.sleep(15)
     while True:
         try:
-            now_gst = get_now_gst()
-            if now_gst.weekday() < 5 and (8 <= now_gst.hour <= 22):
-                registry = get_instrument_registry()
-                active_lenses = registry.get_active_macro_lenses()
-                spine_ok = _is_cache_fresh(
-                    _read_valid_macro_cache(MACRO_GLOBAL_SPINE_FILE, MIN_SPINE_CHARS)
-                )
-                lenses_ok = all(
-                    _is_cache_fresh(_read_valid_macro_cache(MACRO_LENS_FILES[lk], MIN_LENS_CHARS))
-                    for lk in active_lenses
-                    if lk in MACRO_LENS_FILES
-                )
-                if not (spine_ok and lenses_ok):
-                    log_info("[NEXUS] [4H WATCHDOG] Refreshing Global Spine & active regional lenses...")
-                    bundle = refresh_active_macro_layers(
-                        force=True,
-                        trigger_source="AUTO_4H_WATCHDOG",
-                    )
-                    brief = format_consolidated_4h_desk_brief(
-                        bundle,
-                        trigger_source="AUTO_4H_WATCHDOG",
-                    )
-                    chat_id = _get_telegram_chat_id()
-                    if chat_id:
-                        send_telegram_text(chat_id, brief)
+            run_macro_watchdog_tick()
         except Exception as exc:
-            log_warning(f"[NEXUS] [4H WATCHDOG] notice: {exc}")
+            log_warning(f"[4H WATCHDOG] notice: {exc}")
         time.sleep(60)
 
 
@@ -2088,6 +2336,7 @@ def handle_telegram_command(chat_id: str, text: str) -> None:
 
         tier = "SNIPER" if cmd == "/sniper_sync" else "MACRO"
         trigger = "TELEGRAM_SNIPER_SYNC" if tier == "SNIPER" else "TELEGRAM_MACRO_SYNC"
+        reset_macro_watchdog_backoff()
         send_telegram_text(
             chat_id,
             f"[NEXUS] Refreshing 2-Layer Macro & capturing {tier} chart for {cfg.canonical} ({cfg.broker_symbol})...",
@@ -2111,6 +2360,7 @@ def handle_telegram_command(chat_id: str, text: str) -> None:
         return
 
     if cmd in ("/refresh_dossier", "/dossier", "/agent_sync"):
+        reset_macro_watchdog_backoff()
         split_msg = text.strip().split(None, 1)
         news_note = split_msg[1].strip() if len(split_msg) > 1 else ""
         if news_note:
@@ -2284,14 +2534,14 @@ def poll_telegram_updates() -> None:
     token = _get_telegram_bot_token()
     allowed_chat = _get_telegram_chat_id()
     if not token or not allowed_chat:
-        log_error("[NEXUS] Telegram Bridge halted: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID unset/redacted.")
+        log_error("Telegram Bridge halted: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID unset/redacted.")
         return
     if requests is None:
-        log_error("[NEXUS] Telegram Bridge halted: requests package unavailable.")
+        log_error("Telegram Bridge halted: requests package unavailable.")
         return
 
     log_success(
-        f"[NEXUS] Telegram Bridge ({VERSION_TAG}) Online "
+        f"Telegram Bridge ({VERSION_TAG}) Online "
         "(2-Layer Grounded Macro, Normalized Telemetry, Plain-Text + /sendPhoto)..."
     )
     threading.Thread(target=_nexus_background_macro_watchdog, daemon=True).start()
@@ -2316,7 +2566,7 @@ def poll_telegram_updates() -> None:
                         ).start()
         except Exception as exc:
             safe_e = str(exc).replace(token, "[MASKED]") if token else str(exc)
-            log_warning(f"[NEXUS] Telegram polling notice: {safe_e}")
+            log_warning(f"Telegram polling notice: {safe_e}")
             time.sleep(4)
         time.sleep(1)
 

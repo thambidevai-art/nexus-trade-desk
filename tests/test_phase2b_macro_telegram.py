@@ -559,3 +559,116 @@ def test_cmd_screenshot_exact_5digit_and_3digit_with_broker_symbol(
     tb.prepare_chart_and_capture("USDJPY.sd", 155.125, 153.450, tier="MACRO", poc=154.010)
     uj_line = cmd_path.read_text(encoding="utf-8").strip()
     assert uj_line == "155.125,153.450,MACRO,154.010,USDJPY.sd"
+
+
+def test_http_429_quota_exhaustion_stops_immediately_enforces_cooldown_and_allows_manual_macro_sync(
+    isolated_env: tuple[Path, _FakeMT5],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import datetime as dt
+
+    tmp_path, _ = isolated_env
+    tb.reset_macro_watchdog_backoff()
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeSecretKey1234567890")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "100")
+
+    calls: list[str] = []
+    warnings: list[str] = []
+    sent_texts: list[str] = []
+    sent_media: list[tuple[str, str]] = []
+
+    quota_429_payload = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": (
+                "You exceeded your current quota, please check your plan and billing details. "
+                "For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits?key=AIzaFakeSecretKey1234567890"
+            ),
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [
+                        {
+                            "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                            "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                        }
+                    ],
+                }
+            ],
+        }
+    }
+
+    mode = {"quota_error": True}
+
+    def _fake_post(url: str, json: dict[str, Any], timeout: int = 75) -> _FakeResponse:
+        calls.append(url)
+        if mode["quota_error"]:
+            return _FakeResponse(429, quota_429_payload)
+        return _FakeResponse(
+            200,
+            {
+                "usageMetadata": {"promptTokenCount": 200, "candidatesTokenCount": 180, "thoughtsTokenCount": 24},
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "groundingMetadata": {
+                            "webSearchQueries": ["ECB rate path"],
+                            "groundingChunks": [{"web": {"uri": "https://example.com"}}],
+                        },
+                        "content": {
+                            "parts": [
+                                {"text": "Verified grounded macro update after billing restored. " * 8}
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(tb, "requests", SimpleNamespace(post=_fake_post))
+    monkeypatch.setattr(tb, "log_warning", lambda msg: warnings.append(str(msg)))
+    monkeypatch.setattr(tb, "send_telegram_text", lambda cid, txt: sent_texts.append(txt))
+    monkeypatch.setattr(tb, "send_telegram_media", lambda cid, img, txt: sent_media.append((img, txt)))
+    monkeypatch.setattr(tb.time, "sleep", lambda _s: None)
+
+    weekday_gst = dt.datetime(2026, 12, 28, 10, 0, tzinfo=tb.GST_TZ)  # Monday 10:00 GST
+
+    try:
+        # Tick 1: HTTP 429 quota exhaustion stops immediately after 1 call (no attempt=2, no EU/UK lenses)
+        res1 = tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=1000.0)
+        assert res1 == "QUOTA_COOLDOWN"
+        assert len(calls) == 1
+        assert not sent_texts  # Do not spam Telegram on quota failure
+
+        joined_warnings = "\n".join(warnings)
+        assert "RESOURCE_EXHAUSTED" in joined_warnings
+        assert "GenerateRequestsPerDayPerProjectPerModel-FreeTier" in joined_warnings
+        assert "You exceeded your current quota" in joined_warnings
+        assert "https://ai.google.dev/gemini-api/docs/rate-limits" in joined_warnings
+        assert "AIzaFakeSecretKey1234567890" not in joined_warnings
+
+        # Tick 2 (60s later, inside 15m cooldown): zero new requests, zero extra warnings
+        warn_count_after_tick1 = len(warnings)
+        res2 = tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=1060.0)
+        assert res2 == "COOLDOWN"
+        assert len(calls) == 1
+        assert len(warnings) == warn_count_after_tick1
+
+        # Tick 3 (after 15m = 900s expires): tries once, backs off 30m (1800s)
+        res3 = tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=1901.0)
+        assert res3 == "QUOTA_COOLDOWN"
+        assert len(calls) == 2
+        assert tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=3000.0) == "COOLDOWN"
+        assert len(calls) == 2
+
+        # Explicit manual `/macro_sync eu` STILL runs despite active watchdog cooldown & resets backoff on success
+        mode["quota_error"] = False
+        tb.handle_telegram_command("100", "/macro_sync eu")
+        assert len(calls) == 4  # 2 prior + 1 global spine + 1 EU_ECB lens
+        assert (tmp_path / "macro_global_spine.json").is_file()
+        assert (tmp_path / "macro_lens_eu.json").is_file()
+        assert len(sent_media) == 1
+        assert tb._is_watchdog_in_cooldown(now_ts=3001.0) == (False, 0.0)
+    finally:
+        tb.reset_macro_watchdog_backoff()

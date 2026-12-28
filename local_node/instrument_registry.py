@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 import json
+import numbers
 import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -43,13 +44,21 @@ class InstrumentConfigError(InstrumentRegistryError):
 
 
 def to_decimal(value: Any, *, field_name: str = "value") -> Decimal:
-    """Convert numeric input to a finite Decimal via Decimal(str(...))."""
-    if isinstance(value, bool) or value is None:
+    """Convert numeric input (including NumPy scalars) to a finite Decimal."""
+    if (
+        isinstance(value, bool)
+        or (type(value).__module__ == "numpy" and type(value).__name__ in ("bool_", "bool"))
+        or value is None
+    ):
         raise ValueError(f"Invalid numeric value for {field_name}: {value!r}")
     if isinstance(value, Decimal):
         dec = value
-    elif isinstance(value, (int, float, str)):
-        text = value.strip() if isinstance(value, str) else str(value)
+    elif isinstance(value, numbers.Integral):
+        dec = Decimal(int(value))
+    elif isinstance(value, numbers.Real):
+        dec = Decimal(str(float(value)))
+    elif isinstance(value, str):
+        text = value.strip()
         if not text:
             raise ValueError(f"Empty numeric string for {field_name}")
         try:

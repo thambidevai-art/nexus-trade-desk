@@ -210,7 +210,7 @@ def _trip_global_kill_switch_atomic(reason: str) -> None:
     fresh["kill_switch"] = True
     fresh["trading_enabled"] = False
     save_bot_state(fresh)
-    log_warning(f"[NEXUS] [GLOBAL KILL SWITCH ENGAGED] {reason}")
+    log_warning(f"[GLOBAL KILL SWITCH ENGAGED] {reason}")
 
 
 def is_symbol_cb_paused(
@@ -511,7 +511,7 @@ def audit_and_armor_manual_mt5_positions(w_state: dict[str, Any] | None = None) 
                 }
             )
             log_info(
-                f"[NEXUS] [MANUAL AUTO-ARMOR] Ticket #{p.ticket} ({p.symbol}): "
+                f"[MANUAL AUTO-ARMOR] Ticket #{p.ticket} ({p.symbol}): "
                 f"SL={format_fx_price(sl_dec, d)} | TP={format_fx_price(tp_dec, d)} "
                 f"(Min Breath={format_fx_price(min_breath, d)})"
             )
@@ -915,13 +915,13 @@ def process_trap_file(
 
         raw_sym = str(raw_trap.get("symbol") or "").strip()
         if not raw_sym:
-            log_warning(f"[NEXUS] Purged trap without explicit symbol in {filepath}")
+            log_warning(f"Purged trap without explicit symbol in {filepath}")
             changed = True
             continue
         try:
             cfg = registry.resolve_tradable(raw_sym)
         except Exception as exc:
-            log_warning(f"[NEXUS] Skipping non-tradable trap symbol '{raw_sym}': {exc}")
+            log_warning(f"Skipping non-tradable trap symbol '{raw_sym}': {exc}")
             remaining.append(raw_trap)
             continue
 
@@ -949,7 +949,7 @@ def process_trap_file(
             continue
 
         if (now - float(trap.get("created_at", now))) > 21600:
-            log_warning(f"[NEXUS] [{name}] Purged Trap ({sym}): 6-Hour TTL Expired.")
+            log_warning(f"[{name}] Purged Trap ({sym}): 6-Hour TTL Expired.")
             log_ledger_entry(
                 source=src,
                 event_type="TRAP_INVALIDATED",
@@ -972,7 +972,7 @@ def process_trap_file(
 
         invalidated, reason = check_trap_invalidation(sym, trap)
         if invalidated:
-            log_warning(f"[NEXUS] [{name}] Purged Trap ({sym}): {reason}")
+            log_warning(f"[{name}] Purged Trap ({sym}): {reason}")
             log_ledger_entry(
                 source=src,
                 event_type="TRAP_INVALIDATED",
@@ -995,7 +995,7 @@ def process_trap_file(
 
         inv_conds = trap.get("invalidation_conditions", [])
         if is_invalidation_met(sym, inv_conds, is_sell, trap):
-            log_warning(f"[NEXUS] [{name}] Invalidation Condition Met ({sym})! Purging trap.")
+            log_warning(f"[{name}] Invalidation Condition Met ({sym})! Purging trap.")
             log_ledger_entry(
                 source=src,
                 event_type="TRAP_INVALIDATED",
@@ -1040,7 +1040,7 @@ def process_trap_file(
                 remaining.append(raw_trap)
                 continue
 
-            log_info(f"[NEXUS] [{name}] Conditions & ATR Proximity Met ({sym})! Dispatching to MT5...")
+            log_info(f"[{name}] Conditions & ATR Proximity Met ({sym})! Dispatching to MT5...")
             ok, msg = dispatch_scenario_order(
                 symbol=sym,
                 order_type_str=ot,
@@ -1061,7 +1061,7 @@ def process_trap_file(
                 fired_magics.add(magic)
                 remaining = [t for t in remaining if int(t.get("magic", 0)) != magic]
             else:
-                log_error(f"[NEXUS] [{name}] Order execution failed ({sym}): {msg}")
+                log_error(f"[{name}] Order execution failed ({sym}): {msg}")
         else:
             remaining.append(raw_trap)
 
@@ -1194,7 +1194,7 @@ def update_live_positions_cache(enabled_instruments: Sequence[InstrumentConfig])
                 },
             }
         except Exception as exc:
-            log_warning(f"[NEXUS] Live cache hydration notice for {cfg.broker_symbol}: {exc}")
+            log_warning(f"Live cache hydration notice for {cfg.broker_symbol}: {exc}")
 
     pos_list: list[dict[str, Any]] = []
     manual_count = 0
@@ -1339,7 +1339,7 @@ def main_loop() -> None:
     role = str(st.get("node_role", "NEXUS_MASTER")).upper()
     enabled_names = [c.broker_symbol for c in get_instrument_registry().get_enabled_instruments()]
     log_success(
-        f"[NEXUS] Watcher ({VERSION_TAG}) Online | Role: {role} | "
+        f"Watcher ({VERSION_TAG}) Online | Role: {role} | "
         f"Active Pairs: {', '.join(enabled_names)} | Terminal: {st.get('terminal_exe_path')}"
     )
 
@@ -1347,7 +1347,7 @@ def main_loop() -> None:
         try:
             run_watcher_tick()
         except Exception as exc:
-            log_error(f"[NEXUS] Watcher loop error: {exc}")
+            log_error(f"Watcher loop error: {exc}")
         time.sleep(2)
 
 
