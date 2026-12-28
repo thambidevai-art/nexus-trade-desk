@@ -458,9 +458,10 @@ def render_playbook_deployer_card(
           <label style='font-size:12px;'>Lot Override (0=Auto):
             <input type='number' name='lot_override' value='0.0' step='any' min='0.0' style='width:78px;'>
           </label>
-          <button type='submit' class='btn-primary'>Validate &amp; Arm 13XXXXX Traps</button>
+          <button type='submit' id='playbook_deploy_btn' class='btn-primary'>Validate &amp; Arm 13XXXXX Traps</button>
         </div>
       </form>
+      <div id='playbook_deploy_result' role='status' aria-live='polite' style='display:none; margin-top:12px; padding:10px 12px; border-radius:6px; font-size:12.5px; line-height:1.45;'></div>
     </div>
     """
 
@@ -718,19 +719,84 @@ def render_full_dashboard_html(
       return false;
     }}
 
+    function renderDeployResult(state, headline, verdicts) {{
+      const box = document.getElementById('playbook_deploy_result');
+      if (!box) return;
+      const styles = {{
+        pending: {{ bg: '#1e293b', border: '#38bdf8', color: '#e0f2fe' }},
+        armed: {{ bg: '#064e3b', border: '#10b981', color: '#ecfdf5' }},
+        rejected: {{ bg: '#7f1d1d', border: '#ef4444', color: '#fef2f2' }}
+      }};
+      const palette = styles[state] || styles.rejected;
+      box.style.display = 'block';
+      box.style.background = palette.bg;
+      box.style.border = '1px solid ' + palette.border;
+      box.style.borderLeft = '4px solid ' + palette.border;
+      box.style.color = palette.color;
+      box.replaceChildren();
+
+      const titleEl = document.createElement('div');
+      titleEl.style.fontWeight = '700';
+      titleEl.textContent = headline || 'Playbook processed';
+      box.appendChild(titleEl);
+
+      if (Array.isArray(verdicts) && verdicts.length > 0) {{
+        const listEl = document.createElement('ul');
+        listEl.style.margin = '6px 0 0 0';
+        listEl.style.paddingLeft = '18px';
+        listEl.style.fontSize = '12px';
+        for (const item of verdicts) {{
+          const li = document.createElement('li');
+          li.textContent = String(item);
+          listEl.appendChild(li);
+        }}
+        box.appendChild(listEl);
+      }}
+    }}
+
     async function submitPlaybookDeploy(ev) {{
       ev.preventDefault();
       const form = ev.target;
-      const fd = new FormData(form);
-      const body = Object.fromEntries(fd.entries());
-      const resp = await fetch('/deploy_playbook', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify(body)
-      }});
-      const data = await resp.json();
-      setBanner(data.banner || data.error || 'Playbook processed');
-      await refreshLiveState();
+      const btn = document.getElementById('playbook_deploy_btn');
+      const origLabel = btn ? btn.textContent : '';
+      if (btn) {{
+        btn.disabled = true;
+        btn.textContent = 'Validating...';
+      }}
+      renderDeployResult('pending', '[NEXUS] Validating playbook scenarios against local FX gates...', []);
+      try {{
+        const fd = new FormData(form);
+        const body = Object.fromEntries(fd.entries());
+        const resp = await fetch('/deploy_playbook', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(body)
+        }});
+        const rawText = await resp.text();
+        let data = null;
+        try {{
+          data = rawText ? JSON.parse(rawText) : null;
+        }} catch (_parseErr) {{
+          data = null;
+        }}
+        const compactBody = (rawText || '').replace(/\\s+/g, ' ').trim().slice(0, 240);
+        const fallback = 'HTTP ' + resp.status + (compactBody ? ': ' + compactBody : '');
+        const msg = (data && (data.banner || data.error || data.detail)) || fallback;
+        const verdicts = (data && Array.isArray(data.verdicts)) ? data.verdicts : [];
+        const isArmed = Boolean(resp.ok && data && data.status === 'armed');
+        renderDeployResult(isArmed ? 'armed' : 'rejected', msg, verdicts);
+        setBanner(msg);
+        await refreshLiveState();
+      }} catch (err) {{
+        const errMsg = '[NEXUS] Deploy request failed: ' + (err && err.message ? err.message : String(err));
+        renderDeployResult('rejected', errMsg, []);
+        setBanner(errMsg);
+      }} finally {{
+        if (btn) {{
+          btn.disabled = false;
+          btn.textContent = origLabel || 'Validate & Arm 13XXXXX Traps';
+        }}
+      }}
       return false;
     }}
 
