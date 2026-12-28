@@ -1,0 +1,8 @@
+# Nexus Quant Desk — Local Node Runtime Dependencies (C:\01-Nexus\02-Live\.venv\)
+# Lean footprint for 3.50 GB usable RAM Windows VPS (no tzdata, no ML/data bloat).
+MetaTrader5>=5.0.45
+requests>=2.32.3
+fastapi==0.115.0
+uvicorn==0.30.6
+python-multipart>=0.0.9
+APScheduler>=3.10.4,<4.0
