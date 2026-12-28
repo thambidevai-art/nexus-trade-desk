@@ -123,12 +123,15 @@ MACRO_MAX_OUTPUT_TOKENS = 8192
 
 CALENDAR_CACHE_FILE = "ff_calendar_cache.json"
 MACRO_GLOBAL_SPINE_FILE = "macro_global_spine.json"
+MACRO_WATCHDOG_SLOTS_STATE_FILE = "macro_watchdog_slots.json"
 MACRO_LENS_FILES: dict[str, str] = {
     "EU_ECB": "macro_lens_eu.json",
     "UK_BOE": "macro_lens_uk.json",
     "JP_BOJ_CARRY": "macro_lens_jp.json",
 }
-MACRO_REFRESH_SECONDS = 14400  # 4-hour lifecycle
+DEFAULT_MACRO_WATCHDOG_SLOTS_GST: tuple[str, ...] = ("09:30", "15:30")
+MACRO_WATCHDOG_SLOT_WINDOW_MINUTES = 15
+MACRO_REFRESH_SECONDS = 14400  # 4-hour cache freshness fallback for on-demand reads
 MACRO_DEDUP_WINDOW_SECONDS = 60
 MAX_SPINE_WORDS = 380
 MAX_LENS_WORDS = 220
@@ -149,6 +152,7 @@ _WATCHDOG_BACKOFF_STATE: dict[str, Any] = {
     "cooldown_until": 0.0,
     "last_reason": "",
 }
+_WATCHDOG_COMPLETED_SLOTS_MEM: dict[str, float] = {}
 
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:key|api_key|apikey|token|access_token)=)[^&\s\"'<>]+"
@@ -1300,37 +1304,166 @@ def run_gemini_macro_agent(
     return brief
 
 
+def _parse_hhmm_slot(raw_slot: Any) -> str | None:
+    if not isinstance(raw_slot, str):
+        return None
+    parts = raw_slot.strip().split(":")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return f"{hh:02d}:{mm:02d}"
+
+
+def get_macro_watchdog_slots_gst(state: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Read validated Mon-Fri GST macro watchdog slots (`HH:MM`) from bot_state or env."""
+    st = state if isinstance(state, Mapping) else load_bot_state()
+    raw: Any = st.get("MACRO_WATCHDOG_SLOTS_GST")
+    if raw is None:
+        raw = st.get("macro_watchdog_slots_gst")
+    if raw is None:
+        env_raw = os.getenv("MACRO_WATCHDOG_SLOTS_GST", "").strip()
+        raw = env_raw if env_raw else None
+
+    if raw is None:
+        return DEFAULT_MACRO_WATCHDOG_SLOTS_GST
+
+    tokens: list[Any]
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return DEFAULT_MACRO_WATCHDOG_SLOTS_GST
+        tokens = [part.strip() for part in cleaned.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    else:
+        log_warning(
+            f"Invalid MACRO_WATCHDOG_SLOTS_GST={raw!r}; "
+            f"defaulting to {list(DEFAULT_MACRO_WATCHDOG_SLOTS_GST)}."
+        )
+        return DEFAULT_MACRO_WATCHDOG_SLOTS_GST
+
+    parsed: set[str] = set()
+    for item in tokens:
+        slot = _parse_hhmm_slot(item)
+        if slot is None:
+            parsed.clear()
+            break
+        parsed.add(slot)
+
+    if not parsed:
+        log_warning(
+            f"Invalid MACRO_WATCHDOG_SLOTS_GST={raw!r}; "
+            f"defaulting to {list(DEFAULT_MACRO_WATCHDOG_SLOTS_GST)}."
+        )
+        return DEFAULT_MACRO_WATCHDOG_SLOTS_GST
+    return tuple(sorted(parsed))
+
+
+def _match_due_macro_slot(
+    now_gst: datetime.datetime,
+    slots: Sequence[str],
+    window_minutes: int = MACRO_WATCHDOG_SLOT_WINDOW_MINUTES,
+) -> str | None:
+    cur_mins = now_gst.hour * 60 + now_gst.minute
+    for slot in slots:
+        norm = _parse_hhmm_slot(slot)
+        if norm is None:
+            continue
+        sh, sm = int(norm[:2]), int(norm[3:])
+        slot_mins = sh * 60 + sm
+        if 0 <= (cur_mins - slot_mins) < window_minutes:
+            return norm
+    return None
+
+
+def _load_completed_macro_slots() -> dict[str, float]:
+    stamps: dict[str, float] = {}
+    if os.path.exists(MACRO_WATCHDOG_SLOTS_STATE_FILE):
+        try:
+            with open(MACRO_WATCHDOG_SLOTS_STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                raw_slots = data.get("completed_slots", data)
+                if isinstance(raw_slots, dict):
+                    for k, v in raw_slots.items():
+                        try:
+                            stamps[str(k)] = float(v)
+                        except (TypeError, ValueError):
+                            continue
+        except Exception:
+            pass
+    return stamps
+
+
+def _is_macro_slot_completed(slot_id: str) -> bool:
+    with _WATCHDOG_BACKOFF_LOCK:
+        if slot_id in _WATCHDOG_COMPLETED_SLOTS_MEM:
+            return True
+    disk_stamps = _load_completed_macro_slots()
+    if slot_id in disk_stamps:
+        with _WATCHDOG_BACKOFF_LOCK:
+            _WATCHDOG_COMPLETED_SLOTS_MEM[slot_id] = disk_stamps[slot_id]
+        return True
+    return False
+
+
+def _mark_macro_slot_completed(slot_id: str, *, now_ts: float | None = None) -> None:
+    ts = time.time() if now_ts is None else float(now_ts)
+    cutoff = ts - (7 * 86400)
+    merged = _load_completed_macro_slots()
+    with _WATCHDOG_BACKOFF_LOCK:
+        merged.update(_WATCHDOG_COMPLETED_SLOTS_MEM)
+        merged[slot_id] = ts
+        pruned = {k: v for k, v in merged.items() if v >= cutoff}
+        _WATCHDOG_COMPLETED_SLOTS_MEM.clear()
+        _WATCHDOG_COMPLETED_SLOTS_MEM.update(pruned)
+    atomic_write_json(
+        MACRO_WATCHDOG_SLOTS_STATE_FILE,
+        {"version": VERSION_TAG, "completed_slots": pruned},
+    )
+
+
+def reset_macro_watchdog_slot_stamps() -> None:
+    """Clear in-memory macro watchdog slot dedup stamps (used in tests/reset)."""
+    with _WATCHDOG_BACKOFF_LOCK:
+        _WATCHDOG_COMPLETED_SLOTS_MEM.clear()
+
+
 def run_macro_watchdog_tick(
     *,
     now_gst: datetime.datetime | None = None,
     now_ts: float | None = None,
+    state: Mapping[str, Any] | None = None,
 ) -> str:
-    """Execute one 4H watchdog check with exponential cooldown on quota/billing 429s."""
+    """Execute one scheduled Mon-Fri GST Macro Watchdog check with per-slot dedup & 429 backoff."""
     gst = now_gst if now_gst is not None else get_now_gst()
-    if not (gst.weekday() < 5 and (8 <= gst.hour <= 22)):
+    if gst.weekday() >= 5:
         return "OUTSIDE_HOURS"
 
-    registry = get_instrument_registry()
-    active_lenses = registry.get_active_macro_lenses()
-    spine_ok = _is_cache_fresh(
-        _read_valid_macro_cache(MACRO_GLOBAL_SPINE_FILE, MIN_SPINE_CHARS)
-    )
-    lenses_ok = all(
-        _is_cache_fresh(_read_valid_macro_cache(MACRO_LENS_FILES[lk], MIN_LENS_CHARS))
-        for lk in active_lenses
-        if lk in MACRO_LENS_FILES
-    )
-    if spine_ok and lenses_ok:
-        return "FRESH"
+    slots = get_macro_watchdog_slots_gst(state)
+    active_slot = _match_due_macro_slot(gst, slots)
+    if active_slot is None:
+        return "OUTSIDE_SLOT"
+
+    slot_id = f"{gst.strftime('%Y-%m-%d')}@{active_slot}"
+    if _is_macro_slot_completed(slot_id):
+        return "SLOT_ALREADY_DONE"
 
     in_cooldown, _remaining = _is_watchdog_in_cooldown(now_ts=now_ts)
     if in_cooldown:
         return "COOLDOWN"
 
-    log_info("[4H WATCHDOG] Refreshing Global Spine & active regional lenses...")
+    slot_tag = active_slot.replace(":", "")
+    trigger_src = f"SCHEDULED_MACRO_{slot_tag}_GST"
+    log_info(
+        f"[MACRO WATCHDOG] Slot {active_slot} GST due — refreshing Global Spine & active regional lenses..."
+    )
     bundle = refresh_active_macro_layers(
         force=True,
-        trigger_source="AUTO_4H_WATCHDOG",
+        trigger_source=trigger_src,
+        state=state,
     )
     if bundle.get("quota_exhausted"):
         delay = _record_watchdog_failure(
@@ -1341,7 +1474,7 @@ def run_macro_watchdog_tick(
         mins = max(1, int(round(delay / 60.0)))
         err_summary = bundle.get("error_summary") or "HTTP 429 quota/billing exhausted"
         log_warning(
-            f"[4H WATCHDOG] Quota/billing exhausted — pausing auto-refresh for {mins}m ({err_summary})"
+            f"[MACRO WATCHDOG] Quota/billing exhausted — pausing auto-refresh for {mins}m ({err_summary})"
         )
         return "QUOTA_COOLDOWN"
 
@@ -1353,14 +1486,15 @@ def run_macro_watchdog_tick(
         )
         mins = max(1, int(round(delay / 60.0)))
         log_warning(
-            f"[4H WATCHDOG] Macro refresh incomplete — backing off {mins}m before retry."
+            f"[MACRO WATCHDOG] Macro refresh incomplete — backing off {mins}m before retry."
         )
         return "ERROR_COOLDOWN"
 
     reset_macro_watchdog_backoff()
+    _mark_macro_slot_completed(slot_id, now_ts=now_ts)
     brief = format_consolidated_4h_desk_brief(
         bundle,
-        trigger_source="AUTO_4H_WATCHDOG",
+        trigger_source=trigger_src,
     )
     chat_id = _get_telegram_chat_id()
     if chat_id:
@@ -1369,13 +1503,13 @@ def run_macro_watchdog_tick(
 
 
 def _nexus_background_macro_watchdog() -> None:
-    """Mon-Fri 08:00-22:00 GST 4H watchdog pushing ONE consolidated `[NEXUS 4H DESK BRIEF]`."""
+    """Mon-Fri GST scheduled Macro Watchdog (default 09:30 pre-London & 15:30 pre-NY)."""
     time.sleep(15)
     while True:
         try:
             run_macro_watchdog_tick()
         except Exception as exc:
-            log_warning(f"[4H WATCHDOG] notice: {exc}")
+            log_warning(f"[MACRO WATCHDOG] notice: {exc}")
         time.sleep(60)
 
 

@@ -115,6 +115,9 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     monkeypatch.setattr(bookkeeper, "VAULT_DIR", str(tmp_path / "decision_vault"))
     monkeypatch.setattr(tb, "CALENDAR_CACHE_FILE", str(tmp_path / "ff_calendar_cache.json"))
     monkeypatch.setattr(tb, "MACRO_GLOBAL_SPINE_FILE", str(tmp_path / "macro_global_spine.json"))
+    monkeypatch.setattr(tb, "MACRO_WATCHDOG_SLOTS_STATE_FILE", str(tmp_path / "macro_watchdog_slots.json"))
+    tb.reset_macro_watchdog_slot_stamps()
+    tb.reset_macro_watchdog_backoff()
     monkeypatch.setattr(
         tb,
         "MACRO_LENS_FILES",
@@ -632,11 +635,17 @@ def test_http_429_quota_exhaustion_stops_immediately_enforces_cooldown_and_allow
     monkeypatch.setattr(tb, "send_telegram_media", lambda cid, img, txt: sent_media.append((img, txt)))
     monkeypatch.setattr(tb.time, "sleep", lambda _s: None)
 
-    weekday_gst = dt.datetime(2026, 12, 28, 10, 0, tzinfo=tb.GST_TZ)  # Monday 10:00 GST
+    slot_0930_gst = dt.datetime(2026, 12, 28, 9, 30, tzinfo=tb.GST_TZ)  # Monday 09:30 GST (pre-London)
+    slot_1530_gst = dt.datetime(2026, 12, 28, 15, 30, tzinfo=tb.GST_TZ)  # Monday 15:30 GST (pre-NY)
+    off_slot_gst = dt.datetime(2026, 12, 28, 10, 0, tzinfo=tb.GST_TZ)  # Monday 10:00 GST (outside slots)
 
     try:
-        # Tick 1: HTTP 429 quota exhaustion stops immediately after 1 call (no attempt=2, no EU/UK lenses)
-        res1 = tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=1000.0)
+        # Off-slot weekday tick makes zero HTTP calls
+        assert tb.run_macro_watchdog_tick(now_gst=off_slot_gst, now_ts=900.0) == "OUTSIDE_SLOT"
+        assert len(calls) == 0
+
+        # Tick 1 at 09:30 GST: HTTP 429 quota exhaustion stops immediately after 1 call (no attempt=2, no EU/UK lenses)
+        res1 = tb.run_macro_watchdog_tick(now_gst=slot_0930_gst, now_ts=1000.0)
         assert res1 == "QUOTA_COOLDOWN"
         assert len(calls) == 1
         assert not sent_texts  # Do not spam Telegram on quota failure
@@ -648,21 +657,27 @@ def test_http_429_quota_exhaustion_stops_immediately_enforces_cooldown_and_allow
         assert "https://ai.google.dev/gemini-api/docs/rate-limits" in joined_warnings
         assert "AIzaFakeSecretKey1234567890" not in joined_warnings
 
-        # Tick 2 (60s later, inside 15m cooldown): zero new requests, zero extra warnings
+        # Tick 2 (60s later at 09:31 GST, inside 15m cooldown): zero new requests, zero extra warnings
         warn_count_after_tick1 = len(warnings)
-        res2 = tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=1060.0)
+        res2 = tb.run_macro_watchdog_tick(
+            now_gst=dt.datetime(2026, 12, 28, 9, 31, tzinfo=tb.GST_TZ),
+            now_ts=1060.0,
+        )
         assert res2 == "COOLDOWN"
         assert len(calls) == 1
         assert len(warnings) == warn_count_after_tick1
 
-        # Tick 3 (after 15m = 900s expires): tries once, backs off 30m (1800s)
-        res3 = tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=1901.0)
+        # Tick 3 (after 15m = 900s expires, at 15:30 GST slot): tries once, backs off 30m (1800s)
+        res3 = tb.run_macro_watchdog_tick(now_gst=slot_1530_gst, now_ts=1901.0)
         assert res3 == "QUOTA_COOLDOWN"
         assert len(calls) == 2
-        assert tb.run_macro_watchdog_tick(now_gst=weekday_gst, now_ts=3000.0) == "COOLDOWN"
+        assert tb.run_macro_watchdog_tick(
+            now_gst=dt.datetime(2026, 12, 28, 15, 35, tzinfo=tb.GST_TZ),
+            now_ts=3000.0,
+        ) == "COOLDOWN"
         assert len(calls) == 2
 
-        # Explicit manual `/macro_sync eu` STILL runs despite active watchdog cooldown & resets backoff on success
+        # Explicit manual `/macro_sync eu` STILL runs despite active watchdog cooldown & off-slot time
         mode["quota_error"] = False
         tb.handle_telegram_command("100", "/macro_sync eu")
         assert len(calls) == 4  # 2 prior + 1 global spine + 1 EU_ECB lens
@@ -672,3 +687,80 @@ def test_http_429_quota_exhaustion_stops_immediately_enforces_cooldown_and_allow
         assert tb._is_watchdog_in_cooldown(now_ts=3001.0) == (False, 0.0)
     finally:
         tb.reset_macro_watchdog_backoff()
+        tb.reset_macro_watchdog_slot_stamps()
+
+
+def test_scheduled_macro_watchdog_slots_dedup_across_restart_and_config_override(
+    isolated_env: tuple[Path, _FakeMT5],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import datetime as dt
+
+    tmp_path, _ = isolated_env
+    monkeypatch.setenv("GEMINI_API_KEY", "test-live-key")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "100")
+    monkeypatch.delenv("MACRO_WATCHDOG_SLOTS_GST", raising=False)
+
+    # Config parsing: default, list, CSV, env, invalid fallback
+    assert tb.get_macro_watchdog_slots_gst({}) == ("09:30", "15:30")
+    assert tb.get_macro_watchdog_slots_gst({"MACRO_WATCHDOG_SLOTS_GST": ["15:30", "9:00", "20:15"]}) == (
+        "09:00",
+        "15:30",
+        "20:15",
+    )
+    assert tb.get_macro_watchdog_slots_gst({"MACRO_WATCHDOG_SLOTS_GST": "09:15, 15:45"}) == ("09:15", "15:45")
+    for bad in (["25:00"], ["09:99"], "invalid", 123, []):
+        assert tb.get_macro_watchdog_slots_gst({"MACRO_WATCHDOG_SLOTS_GST": bad}) == ("09:30", "15:30")
+
+    calls: list[str] = []
+    sent_texts: list[str] = []
+
+    def _ok_post(url: str, json: dict[str, Any], timeout: int = 75) -> _FakeResponse:
+        calls.append(url)
+        return _FakeResponse(
+            200,
+            {
+                "usageMetadata": {"promptTokenCount": 180, "candidatesTokenCount": 150, "thoughtsTokenCount": 20},
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "groundingMetadata": {
+                            "webSearchQueries": ["macro query"],
+                            "groundingChunks": [{"web": {"uri": "https://example.com"}}],
+                        },
+                        "content": {"parts": [{"text": "Verified grounded macro summary content. " * 10}]},
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(tb, "requests", SimpleNamespace(post=_ok_post))
+    monkeypatch.setattr(tb, "send_telegram_text", lambda cid, txt: sent_texts.append(txt))
+
+    # Weekend returns OUTSIDE_HOURS
+    sat_gst = dt.datetime(2026, 12, 26, 9, 30, tzinfo=tb.GST_TZ)
+    assert tb.run_macro_watchdog_tick(now_gst=sat_gst, now_ts=100.0) == "OUTSIDE_HOURS"
+    assert len(calls) == 0
+
+    # Weekday 09:30 GST refreshes Global Spine + EU_ECB + UK_BOE (3 calls)
+    mon_0930 = dt.datetime(2026, 12, 28, 9, 30, tzinfo=tb.GST_TZ)
+    assert tb.run_macro_watchdog_tick(now_gst=mon_0930, now_ts=1000.0) == "REFRESHED"
+    assert len(calls) == 3
+    assert len(sent_texts) == 1
+    assert (tmp_path / "macro_watchdog_slots.json").is_file()
+
+    # Simulate daemon restart at 09:32 GST (clear in-memory stamps): disk dedup prevents double refresh
+    tb.reset_macro_watchdog_slot_stamps()
+    mon_0932 = dt.datetime(2026, 12, 28, 9, 32, tzinfo=tb.GST_TZ)
+    assert tb.run_macro_watchdog_tick(now_gst=mon_0932, now_ts=1120.0) == "SLOT_ALREADY_DONE"
+    assert len(calls) == 3
+
+    # Second scheduled slot at 15:30 GST (6h later in wall-clock time) runs cleanly
+    monkeypatch.setattr(tb, "MACRO_DEDUP_WINDOW_SECONDS", 0)
+    mon_1530 = dt.datetime(2026, 12, 28, 15, 30, tzinfo=tb.GST_TZ)
+    assert tb.run_macro_watchdog_tick(now_gst=mon_1530, now_ts=22600.0) == "REFRESHED"
+    assert len(calls) == 6
+
+    # Manual /refresh_dossier remains immediate even outside scheduled slots
+    tb.handle_telegram_command("100", "/refresh_dossier CPI surprise")
+    assert len(calls) == 9

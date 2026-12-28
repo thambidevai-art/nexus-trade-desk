@@ -6,8 +6,9 @@ Single-node MVP (`:8022` Master VPS only):
 - Stdlib `GST_TZ = timezone(timedelta(hours=4))` + UTC timestamps (zero `tzdata`).
 - Strictly read-only access to `bot_state.json` and `watcher_state.json`.
 - Fail-closed Cloud Brain URL validation (blocks `mt5-sniper-brain`; non-fatal skip if unset).
-- Staggered 2H cron per instrument (`:05` EURUSD, `:07` EURGBP) for prefix caching.
-- `SWARM_MODEL` / `HIGH_CONVICTION_MODEL` / `SWARM_THINKING_LEVEL` routing,
+- Session-targeted Mon-Fri GST cron per instrument (default `11:05/16:05` EURUSD,
+  `11:07/16:07` EURGBP via `SWARM_CRON_HOURS_GST` + `cron_minute_offset`) for prefix caching.
+- `SWARM_MODEL` / `HIGH_CONVICTION_MODEL` / `SWARM_THINKING_LEVEL` (default `LOW`) routing,
   `thoughtsTokenCount` logging, irreversible `desk_verdict` (`READY` only),
   Universal Currency Bucket (`max_same_direction_per_currency=1`), and
   `max_portfolio_open_risk_pct=6.0%` with conservative unprotected `Magic == 0` guard.
@@ -69,6 +70,7 @@ try:
         round_price,
         select_conservative_tick_value,
         to_decimal,
+        validate_spread_to_atr,
     )
     from local_node.logger import log_error, log_info, log_success, log_warning
     from local_node.outbound_broadcaster import broadcast_traps
@@ -121,6 +123,7 @@ except ImportError:
         round_price,
         select_conservative_tick_value,
         to_decimal,
+        validate_spread_to_atr,
     )
     from logger import log_error, log_info, log_success, log_warning  # type: ignore[no-redef]
     from outbound_broadcaster import broadcast_traps  # type: ignore[no-redef]
@@ -153,7 +156,8 @@ GST_TZ = datetime.timezone(GST_OFFSET)
 
 DEFAULT_SWARM_MODEL = "gemini-helium"
 DEFAULT_HIGH_CONVICTION_MODEL = "gemini-4-neon"
-DEFAULT_SWARM_THINKING_LEVEL = "MEDIUM"
+DEFAULT_SWARM_THINKING_LEVEL = "LOW"
+DEFAULT_SWARM_CRON_HOURS_GST: tuple[int, ...] = (11, 16)
 VALID_THINKING_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH"})
 VALID_DESK_VERDICTS = frozenset({"SKIP", "BLOCKED", "WAIT", "READY"})
 
@@ -191,7 +195,7 @@ def get_cloud_brain_url() -> tuple[str, str]:
         return "", "UNSET_URL"
     if FORBIDDEN_LEGACY_BRAIN_HOST in raw.lower():
         log_error(
-            f"[NEXUS] Blocked forbidden legacy Cloud Brain URL containing '{FORBIDDEN_LEGACY_BRAIN_HOST}'."
+            f"Blocked forbidden legacy Cloud Brain URL containing '{FORBIDDEN_LEGACY_BRAIN_HOST}'."
         )
         return "", "FORBIDDEN_LEGACY_URL"
     return raw, "OK"
@@ -223,11 +227,65 @@ def get_swarm_model_config(
     ).strip().upper()
     if raw_lvl not in VALID_THINKING_LEVELS:
         log_warning(
-            f"[NEXUS] Invalid SWARM_THINKING_LEVEL='{raw_lvl}'; "
+            f"Invalid SWARM_THINKING_LEVEL='{raw_lvl}'; "
             f"defaulting to '{DEFAULT_SWARM_THINKING_LEVEL}'."
         )
         raw_lvl = DEFAULT_SWARM_THINKING_LEVEL
     return model_name, raw_lvl
+
+
+def get_swarm_cron_hours_gst(state: Mapping[str, Any] | None = None) -> tuple[int, ...]:
+    """Read validated Mon-Fri GST cron hours from `SWARM_CRON_HOURS_GST` (bot_state or env)."""
+    st = state if isinstance(state, Mapping) else load_bot_state()
+    raw: Any = st.get("SWARM_CRON_HOURS_GST")
+    if raw is None:
+        raw = st.get("swarm_cron_hours_gst")
+    if raw is None:
+        env_raw = os.getenv("SWARM_CRON_HOURS_GST", "").strip()
+        raw = env_raw if env_raw else None
+
+    if raw is None:
+        return DEFAULT_SWARM_CRON_HOURS_GST
+
+    tokens: list[Any]
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return DEFAULT_SWARM_CRON_HOURS_GST
+        tokens = [part.strip() for part in cleaned.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    else:
+        log_warning(
+            f"Invalid SWARM_CRON_HOURS_GST={raw!r}; defaulting to {list(DEFAULT_SWARM_CRON_HOURS_GST)}."
+        )
+        return DEFAULT_SWARM_CRON_HOURS_GST
+
+    parsed: set[int] = set()
+    for item in tokens:
+        if isinstance(item, bool):
+            parsed.clear()
+            break
+        try:
+            if isinstance(item, int):
+                hr = item
+            elif isinstance(item, str) and item.isdigit():
+                hr = int(item)
+            else:
+                raise ValueError("non-integer")
+            if not (0 <= hr <= 23):
+                raise ValueError("out-of-range")
+            parsed.add(hr)
+        except ValueError:
+            parsed.clear()
+            break
+
+    if not parsed:
+        log_warning(
+            f"Invalid SWARM_CRON_HOURS_GST={raw!r}; defaulting to {list(DEFAULT_SWARM_CRON_HOURS_GST)}."
+        )
+        return DEFAULT_SWARM_CRON_HOURS_GST
+    return tuple(sorted(parsed))
 
 
 def get_now_utc() -> datetime.datetime:
@@ -275,19 +333,23 @@ def compute_staggered_cron_schedule(
 def register_swarm_cron_jobs(
     scheduler: Any,
     instruments: Sequence[InstrumentConfig] | None = None,
+    *,
+    state: Mapping[str, Any] | None = None,
 ) -> list[tuple[str, int]]:
-    """Register staggered 2H Mon-Fri GST cron jobs (e.g. `:05` EURUSD, `:07` EURGBP)."""
+    """Register session-targeted Mon-Fri GST cron jobs (default 11 & 16 GST; `:05` EU, `:07` EG)."""
+    hours = get_swarm_cron_hours_gst(state)
+    hour_expr = ",".join(str(h) for h in hours)
     registered: list[tuple[str, int]] = []
     for cfg, minute_offset in compute_staggered_cron_schedule(instruments):
-        job_id = f"cron_2h_swarm_{cfg.canonical}"
+        job_id = f"cron_session_swarm_{cfg.canonical}"
         scheduler.add_job(
             run_swarm_analysis,
             "cron",
             day_of_week="mon-fri",
-            hour="8,10,12,14,16,18,20,22",
+            hour=hour_expr,
             minute=minute_offset,
             timezone=GST_TZ,
-            args=[f"2H_SCHEDULED_SYNC_{cfg.canonical}", False, cfg.broker_symbol],
+            args=[f"SESSION_SCHEDULED_SYNC_{cfg.canonical}", False, cfg.broker_symbol],
             id=job_id,
             replace_existing=True,
         )
@@ -539,10 +601,10 @@ def call_cloud_brain(
     """Dispatch normalized telemetry + model/thinking/macro payload to Cloud Brain."""
     brain_url, url_status = get_cloud_brain_url()
     if not brain_url:
-        log_warning(f"[NEXUS] [AUTO-SWARM] Skipping Cloud Brain HTTP call ({url_status}).")
+        log_warning(f"[AUTO-SWARM] Skipping Cloud Brain HTTP call ({url_status}).")
         return {}
     if requests is None:
-        log_warning("[NEXUS] [AUTO-SWARM] Skipping Cloud Brain HTTP call (requests unavailable).")
+        log_warning("[AUTO-SWARM] Skipping Cloud Brain HTTP call (requests unavailable).")
         return {}
 
     cfg = get_instrument_registry().resolve(symbol)
@@ -567,7 +629,7 @@ def call_cloud_brain(
     }
     try:
         log_info(
-            f"[NEXUS] [AUTO-SWARM] Dispatching {cfg.broker_symbol} to Cloud Brain "
+            f"[AUTO-SWARM] Dispatching {cfg.broker_symbol} to Cloud Brain "
             f"(model={model_name} | thinking={thinking_level} | timeout={CLOUD_BRAIN_TIMEOUT_SEC}s)..."
         )
         r = requests.post(
@@ -581,14 +643,14 @@ def call_cloud_brain(
             um = data.get("usageMetadata") or data.get("usage") or {}
             t_tok = int(um.get("thoughtsTokenCount", 0) or 0) if isinstance(um, Mapping) else 0
             log_info(
-                f"[NEXUS] [CLOUD BRAIN USAGE] {cfg.canonical} | model={model_name} | "
+                f"[CLOUD BRAIN USAGE] {cfg.canonical} | model={model_name} | "
                 f"thinking={thinking_level} | thoughtsTokenCount={t_tok} | "
                 f"desk_verdict={data.get('desk_verdict', 'N/A')}"
             )
             return data
-        log_error(f"[NEXUS] Cloud Brain HTTP {r.status_code}: {r.text[:300]}")
+        log_error(f"Cloud Brain HTTP {r.status_code}: {r.text[:300]}")
     except Exception as exc:
-        log_error(f"[NEXUS] Cloud Brain request exception: {exc}")
+        log_error(f"Cloud Brain request exception: {exc}")
     return {}
 
 
@@ -649,53 +711,55 @@ def _get_local_gate_fn():
 
 
 def run_swarm_analysis(
-    trigger_reason: str = "2H_SCHEDULED_SYNC",
+    trigger_reason: str = "SESSION_SCHEDULED_SYNC",
     dry_run: bool = False,
     symbol: str = "",
 ) -> None:
     """Run one symbol-scoped Cloud Brain Swarm cycle with full FX safety gates."""
     if not str(symbol or "").strip():
-        log_warning("[NEXUS] [AUTO-SWARM] Skipping run_swarm_analysis: explicit symbol is required.")
+        log_warning("[AUTO-SWARM] Skipping run_swarm_analysis: explicit symbol is required.")
         return
 
     if not SWARM_EXECUTION_LOCK.acquire(blocking=False):
-        log_info("[NEXUS] [AUTO-SWARM] Analysis already in progress; skipping overlapping trigger.")
+        log_info("[AUTO-SWARM] Analysis already in progress; skipping overlapping trigger.")
         return
 
     try:
         st = load_bot_state()
         ws = load_watcher_state()
-        cfg = get_instrument_registry().resolve_tradable(symbol)
+        registry = get_instrument_registry()
+        cfg = registry.resolve_tradable(symbol)
         sym = cfg.broker_symbol
         d = cfg.digits
+        is_manual = "MANUAL" in str(trigger_reason).upper()
 
         brain_url, url_status = get_cloud_brain_url()
         if not brain_url:
-            log_warning(f"[NEXUS] [AUTO-SWARM SKIPPED] {cfg.canonical}: Cloud Brain URL unavailable ({url_status}).")
+            log_warning(f"[AUTO-SWARM SKIPPED] {cfg.canonical}: Cloud Brain URL unavailable ({url_status}).")
             return
 
         if not dry_run:
             wk_block, wk_reason = is_weekend_or_pre_monday_8am_gst()
             if wk_block:
-                log_info(f"[NEXUS] [AUTO-SWARM SKIPPED] {cfg.canonical}: {wk_reason}")
+                log_info(f"[AUTO-SWARM SKIPPED] {cfg.canonical}: {wk_reason}")
                 return
             cb_block, cb_reason = is_circuit_breaker_locked(cfg.canonical, state=st, w_state=ws)
             if cb_block:
-                log_warning(f"[NEXUS] [AUTO-SWARM LOCKED] {cfg.canonical}: {cb_reason}")
+                log_warning(f"[AUTO-SWARM LOCKED] {cfg.canonical}: {cb_reason}")
                 return
 
         dedup_file = get_debate_dedup_filepath(cfg.canonical)
-        if not dry_run and "MANUAL" not in str(trigger_reason).upper():
+        if not dry_run and not is_manual:
             db_blk, db_rsn = is_77_entry_blackout(cfg)
             if db_blk:
-                log_info(f"[NEXUS] [AUTO-SWARM PAUSED] {cfg.canonical}: {db_rsn}")
+                log_info(f"[AUTO-SWARM PAUSED] {cfg.canonical}: {db_rsn}")
                 return
             if os.path.exists(dedup_file):
                 try:
                     with open(dedup_file, "r", encoding="utf-8") as df:
                         last_ts = float(df.read().strip() or 0.0)
                     if (time.time() - last_ts) < DEBATE_DEDUP_SECONDS:
-                        log_info(f"[NEXUS] [AUTO-SWARM DEDUP] Skipping {cfg.canonical} (< 30m since last run).")
+                        log_info(f"[AUTO-SWARM DEDUP] Skipping {cfg.canonical} (< 30m since last run).")
                         return
                 except Exception:
                     pass
@@ -704,18 +768,39 @@ def run_swarm_analysis(
         buys, sells, total_77 = get_namespace_directional_counts(sym, 77)
         if not dry_run and total_77 >= 3:
             log_info(
-                f"[NEXUS] [AUTO-SWARM] {cfg.canonical} 77XXXXX channel at max capacity "
+                f"[AUTO-SWARM] {cfg.canonical} 77XXXXX channel at max capacity "
                 f"({total_77}/3 open: {buys}L/{sells}S)."
             )
             return
 
-        hyd = get_instrument_registry().hydrate(sym, mt5_client=mt5)
+        hyd = registry.hydrate(sym, mt5_client=mt5)
         spot_dec = round_price((hyd.bid + hyd.ask) / Decimal("2"), d)
         spot = float(spot_dec)
         poc, vwap = get_intraday_poc_and_vwap(sym)
-        m15_atr = get_m15_atr(sym, 14)
+        try:
+            m15_atr = get_m15_atr(sym, 14)
+        except ValueError as exc:
+            if not dry_run and not is_manual:
+                log_warning(f"[AUTO-SWARM COST GATE] Skipping {cfg.canonical}: {exc}")
+                return
+            raise
 
-        force_macro = ("POST_TIER1" in trigger_reason) or ("MANUAL" in trigger_reason)
+        # Pre-dispatch cost gate for scheduled runs: skip Cloud Brain HTTP if spread/ATR > 0.22
+        if not dry_run and not is_manual:
+            ratio_ok, ratio_rsn, ratio_val = validate_spread_to_atr(
+                hyd.spread_price,
+                m15_atr,
+                max_ratio=registry.max_spread_to_atr_ratio,
+            )
+            if not ratio_ok:
+                ratio_str = f"{float(ratio_val):.3f}" if ratio_val is not None else "N/A"
+                log_info(
+                    f"[AUTO-SWARM COST GATE] Skipping {cfg.canonical} Cloud Brain dispatch: "
+                    f"{ratio_rsn} (spread/ATR={ratio_str} > {registry.max_spread_to_atr_ratio})."
+                )
+                return
+
+        force_macro = ("POST_TIER1" in trigger_reason) or is_manual
         _macro_txt, macro_meta = assemble_macro_context_for_symbol(
             cfg.canonical,
             force=force_macro,
@@ -750,7 +835,7 @@ def run_swarm_analysis(
 
         verdict_ok, verdict_reason = evaluate_desk_verdict(brain_resp)
         if not verdict_ok:
-            log_warning(f"[NEXUS] [AUTO-SWARM] {cfg.canonical} halted by desk_verdict: {verdict_reason}")
+            log_warning(f"[AUTO-SWARM] {cfg.canonical} halted by desk_verdict: {verdict_reason}")
             log_ledger_entry(
                 source="AUTO_SWARM",
                 event_type="DESK_VERDICT_BLOCKED",
@@ -879,18 +964,18 @@ def run_swarm_analysis(
 
         if not armed_traps:
             log_warning(
-                f"[NEXUS] [AUTO-SWARM] {cfg.canonical}: All scenarios rejected "
+                f"[AUTO-SWARM] {cfg.canonical}: All scenarios rejected "
                 f"({' ; '.join(gate_verdicts)})."
             )
             return
 
         if dry_run:
-            log_success(f"[NEXUS] [DRY-RUN COMPLETE] {cfg.canonical}: {len(armed_traps)} trap(s) passed.")
+            log_success(f"[DRY-RUN COMPLETE] {cfg.canonical}: {len(armed_traps)} trap(s) passed.")
             return
 
         _save_symbol_auto_traps(sym, armed_traps)
         log_success(
-            f"[NEXUS] [AUTO-SWARM] Armed {len(armed_traps)} Virtual Trap(s) for {sym} (Batch #{batch_magic})."
+            f"[AUTO-SWARM] Armed {len(armed_traps)} Virtual Trap(s) for {sym} (Batch #{batch_magic})."
         )
 
         trap_lines = []
@@ -932,7 +1017,7 @@ def trigger_reanalysis_with_cooldown(symbol: str, reason_label: str) -> None:
     if (now - LAST_RETRIGGER_TS.get(symbol, 0.0)) < RETRIGGER_COOLDOWN_SECONDS:
         return
     LAST_RETRIGGER_TS[symbol] = now
-    log_info(f"[NEXUS] [AUTO-SWARM] Spawning immediate re-analysis for {symbol} ({reason_label})...")
+    log_info(f"[AUTO-SWARM] Spawning immediate re-analysis for {symbol} ({reason_label})...")
     threading.Thread(
         target=run_swarm_analysis,
         args=(reason_label, False, symbol),
@@ -1012,13 +1097,13 @@ def sync_tier1_news_triggers(scheduler: Any) -> None:
 def start_engine() -> None:
     initialize_isolated_mt5()
     if BlockingScheduler is None or ThreadPoolExecutor is None:
-        log_error("[NEXUS] [AUTONOMOUS ENGINE] APScheduler unavailable; cannot start scheduler.")
+        log_error("[AUTONOMOUS ENGINE] APScheduler unavailable; cannot start scheduler.")
         return
 
     brain_url, url_status = get_cloud_brain_url()
     if not brain_url:
         log_warning(
-            f"[NEXUS] [AUTONOMOUS ENGINE] Cloud Brain URL unavailable ({url_status}); "
+            f"[AUTONOMOUS ENGINE] Cloud Brain URL unavailable ({url_status}); "
             "booting in standby mode (Swarm HTTP calls will skip cleanly without crashing)."
         )
 
@@ -1034,13 +1119,18 @@ def start_engine() -> None:
         executors={"default": ThreadPoolExecutor(6)},
         timezone=GST_TZ,
     )
+    hours_gst = get_swarm_cron_hours_gst()
     staggered = register_swarm_cron_jobs(scheduler, enabled)
     scheduler.add_job(manage_autonomous_state_and_traps, "interval", seconds=2, id="fast_2s_monitor")
     scheduler.add_job(sync_tier1_news_triggers, "interval", minutes=30, args=[scheduler], id="news_sync")
 
     sync_tier1_news_triggers(scheduler)
+    hrs_str = ",".join(str(h) for h in hours_gst)
     sched_str = ", ".join(f"{sym}@:{m:02d}" for sym, m in staggered)
-    log_success(f"[NEXUS] Autonomous Swarm Engine ({VERSION_TAG}) Online | Staggered 2H GST Cron: {sched_str}")
+    log_success(
+        f"Autonomous Swarm Engine ({VERSION_TAG}) Online | "
+        f"Session GST Cron (hours={hrs_str}): {sched_str}"
+    )
     scheduler.start()
 
 

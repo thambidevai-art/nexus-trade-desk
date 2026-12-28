@@ -505,19 +505,100 @@ def test_cloud_brain_url_blocks_legacy_gold_and_handles_unset_nonfatally(
     assert http_called == []
 
 
-def test_staggered_cron_registration_and_per_symbol_dedup() -> None:
+def test_staggered_cron_registration_and_per_symbol_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     jobs: list[dict[str, Any]] = []
 
     class _FakeSched:
         def add_job(self, func: Any, trigger: str, **kwargs: Any) -> None:
             jobs.append({"func": func, "trigger": trigger, **kwargs})
 
-    reg = ae.register_swarm_cron_jobs(_FakeSched())
+    monkeypatch.delenv("SWARM_CRON_HOURS_GST", raising=False)
+    reg = ae.register_swarm_cron_jobs(_FakeSched(), state={})
     assert reg == [("EURUSD", 5), ("EURGBP", 7)]
+    assert jobs[0]["day_of_week"] == "mon-fri"
+    assert jobs[0]["hour"] == "11,16"
     assert jobs[0]["minute"] == 5 and jobs[0]["timezone"] == ae.GST_TZ
+    assert jobs[1]["hour"] == "11,16"
     assert jobs[1]["minute"] == 7 and jobs[1]["timezone"] == ae.GST_TZ
     assert ae.get_debate_dedup_filepath("EURUSD") == "last_swarm_debate_ts_EURUSD.txt"
     assert ae.get_debate_dedup_filepath("EURGBP") == "last_swarm_debate_ts_EURGBP.txt"
+
+    # Default SWARM_THINKING_LEVEL is LOW; HIGH_CONVICTION_MODEL stays gemini-4-neon
+    m_def, lvl_def = ae.get_swarm_model_config("SESSION_SCHEDULED_SYNC_EURUSD", state={})
+    assert m_def == "gemini-helium"
+    assert lvl_def == "LOW"
+    m_hc, _ = ae.get_swarm_model_config("MANUAL_HIGH_CONVICTION", state={})
+    assert m_hc == "gemini-4-neon"
+
+    # Configurable SWARM_CRON_HOURS_GST: list, CSV, env, and safe fallback on invalid inputs
+    assert ae.get_swarm_cron_hours_gst({"SWARM_CRON_HOURS_GST": [19, 11, 15]}) == (11, 15, 19)
+    assert ae.get_swarm_cron_hours_gst({"SWARM_CRON_HOURS_GST": "11,15,19"}) == (11, 15, 19)
+    monkeypatch.setenv("SWARM_CRON_HOURS_GST", "10,16,20")
+    assert ae.get_swarm_cron_hours_gst({}) == (10, 16, 20)
+    monkeypatch.delenv("SWARM_CRON_HOURS_GST", raising=False)
+    for bad in ([25], [-1], [True], "abc", "", 11):
+        assert ae.get_swarm_cron_hours_gst({"SWARM_CRON_HOURS_GST": bad}) == (11, 16)
+
+    jobs_3x: list[dict[str, Any]] = []
+
+    class _FakeSched3x:
+        def add_job(self, func: Any, trigger: str, **kwargs: Any) -> None:
+            jobs_3x.append({"func": func, "trigger": trigger, **kwargs})
+
+    ae.register_swarm_cron_jobs(_FakeSched3x(), state={"SWARM_CRON_HOURS_GST": [11, 15, 19]})
+    assert jobs_3x[0]["hour"] == "11,15,19"
+    assert jobs_3x[1]["hour"] == "11,15,19"
+
+
+def test_pre_dispatch_cost_gate_skips_scheduled_compressed_spread_but_allows_manual_cloud_sync(
+    isolated_env: tuple[Path, _FakeMT5],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tmp_path, _ = isolated_env
+    monkeypatch.setenv("NEXUS_BRAIN_URL", "https://nexus-trade-brain.me-central1.run.app/analyze_market")
+    monkeypatch.setenv("WEBHOOK_SECRET_TOKEN", "test-secret")
+    monkeypatch.setattr(ae, "is_weekend_or_pre_monday_8am_gst", lambda: (False, "OK"))
+    monkeypatch.setattr(ae, "is_circuit_breaker_locked", lambda *a, **kw: (False, "OK"))
+    monkeypatch.setattr(ae, "is_77_entry_blackout", lambda _cfg: (False, "OK"))
+    monkeypatch.setattr(ae, "get_intraday_poc_and_vwap", lambda _sym: (1.08500, 1.08510))
+    # EURUSD spread is 0.00012; tiny ATR 0.00040 -> spread/ATR = 0.30 > 0.22
+    monkeypatch.setattr(ae, "get_m15_atr", lambda _sym, _p=14: 0.00040)
+    monkeypatch.setattr(
+        ae,
+        "assemble_macro_context_for_symbol",
+        lambda *a, **kw: ("MACRO", {"global_spine": {"summary": "S"}, "lens_keys": [], "lenses": {}}),
+    )
+    monkeypatch.setattr(ae, "build_headless_telemetry", lambda *a, **kw: "TELEM")
+
+    http_calls: list[str] = []
+    monkeypatch.setattr(
+        ae,
+        "call_cloud_swarm_with_retry",
+        lambda trig, sym, *a, **kw: (http_calls.append(trig) or {}),
+    )
+
+    # Scheduled run skips Cloud Brain HTTP dispatch cleanly
+    ae.run_swarm_analysis("SESSION_SCHEDULED_SYNC_EURUSD", dry_run=False, symbol="EURUSD.sd")
+    assert http_calls == []
+
+    # Manual /cloud_sync bypasses spread/ATR pre-dispatch cost gate and runs immediately
+    ae.run_swarm_analysis("TELEGRAM_MANUAL_SWARM", dry_run=False, symbol="EURUSD.sd")
+    assert http_calls == ["TELEGRAM_MANUAL_SWARM"]
+
+    # Bank holiday / blackout skips scheduled run with zero HTTP calls
+    http_calls.clear()
+    monkeypatch.setattr(ae, "get_m15_atr", lambda _sym, _p=14: 0.00150)
+    monkeypatch.setattr(ae, "is_77_entry_blackout", lambda _cfg: (True, "USD Bank Holiday"))
+    ae.run_swarm_analysis("SESSION_SCHEDULED_SYNC_EURUSD", dry_run=False, symbol="EURUSD.sd")
+    assert http_calls == []
+
+    # Circuit breaker pause skips scheduled run with zero HTTP calls
+    monkeypatch.setattr(ae, "is_77_entry_blackout", lambda _cfg: (False, "OK"))
+    monkeypatch.setattr(ae, "is_circuit_breaker_locked", lambda *a, **kw: (True, "EURUSD paused"))
+    ae.run_swarm_analysis("SESSION_SCHEDULED_SYNC_EURUSD", dry_run=False, symbol="EURUSD.sd")
+    assert http_calls == []
 
 
 def test_desk_verdict_fail_closed_and_thoughts_token_logging(
