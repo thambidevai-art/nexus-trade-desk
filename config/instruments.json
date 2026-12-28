@@ -1,0 +1,194 @@
+{
+  "schema_version": "1.0",
+  "desk_name": "NEXUS",
+  "defaults": {
+    "default_trading_enabled": false,
+    "default_outbound_copy_enabled": false,
+    "safety_semantics_note": "Seed defaults only for a fresh bot_state.json; live toggles are owned exclusively by bot_state.json to avoid config/state split-brain.",
+    "max_spread_to_atr_ratio": 0.22,
+    "min_sl_atr_multiplier": 1.0,
+    "preferred_sl_atr_multiplier": 1.25,
+    "max_min_lot_risk_multiplier": 1.5,
+    "default_commission_per_lot_usd": 7.0,
+    "atr_period": 14,
+    "sl_pad_atr_multiplier": 0.35,
+    "sl_pad_spread_multiplier": 3.0,
+    "pre_padded_atr_threshold": 1.15,
+    "pre_padded_spread_multiplier": 2.0,
+    "auto_swarm_pre_padded_atr_threshold": 1.5,
+    "auto_swarm_sl_pad_atr_multiplier": 0.5,
+    "auto_swarm_sweep_floor_atr_multiplier": 0.25,
+    "virtual_proximity_atr_multiplier": 0.35,
+    "wick_zone_tol_atr_multiplier": 0.3,
+    "wick_min_size_atr_multiplier": 0.15,
+    "wick_close_buffer_atr_multiplier": 0.1,
+    "pending_to_market_atr_multiplier": 0.2,
+    "ladder_min_spacing_atr_multiplier": 0.75,
+    "max_portfolio_open_risk_pct": 6.0,
+    "max_same_direction_per_currency": 1
+  },
+  "instruments": {
+    "EURUSD": {
+      "canonical": "EURUSD",
+      "broker_symbol": "EURUSD.sd",
+      "alias": "eu",
+      "enabled": true,
+      "role": "TRADING",
+      "style_bias": "TREND_AND_PULLBACK",
+      "digits": 5,
+      "pip_size": 0.0001,
+      "min_ladder_pips": 15.0,
+      "round_handle_steps": [0.005, 0.01],
+      "max_spread_pips": 3.5,
+      "commission_per_lot_usd": 7.0,
+      "currency_base": "EUR",
+      "currency_quote": "USD",
+      "currency_signs": {
+        "EUR": 1,
+        "USD": -1
+      },
+      "session_window_gst": {
+        "start": "11:00",
+        "end": "20:00",
+        "label": "London/NY"
+      },
+      "macro_lenses": ["EU_ECB"],
+      "calendar_currencies": ["EUR", "USD"],
+      "cron_minute_offset": 5
+    },
+    "EURGBP": {
+      "canonical": "EURGBP",
+      "broker_symbol": "EURGBP.sd",
+      "alias": "eg",
+      "enabled": true,
+      "role": "TRADING",
+      "style_bias": "MEAN_REVERSION_PREFERRED",
+      "digits": 5,
+      "pip_size": 0.0001,
+      "min_ladder_pips": 12.0,
+      "round_handle_steps": [0.005, 0.01],
+      "max_spread_pips": 3.5,
+      "commission_per_lot_usd": 7.0,
+      "currency_base": "EUR",
+      "currency_quote": "GBP",
+      "currency_signs": {
+        "EUR": 1,
+        "GBP": -1
+      },
+      "session_window_gst": {
+        "start": "11:00",
+        "end": "20:00",
+        "label": "London/NY"
+      },
+      "macro_lenses": ["EU_ECB", "UK_BOE"],
+      "calendar_currencies": ["EUR", "GBP"],
+      "cron_minute_offset": 7
+    },
+    "USDJPY": {
+      "canonical": "USDJPY",
+      "broker_symbol": "USDJPY.sd",
+      "alias": "uj",
+      "enabled": false,
+      "role": "TRADING",
+      "style_bias": "TREND_AND_PULLBACK",
+      "digits": 3,
+      "pip_size": 0.01,
+      "min_ladder_pips": 20.0,
+      "round_handle_steps": [0.5, 1.0],
+      "max_spread_pips": 4.0,
+      "commission_per_lot_usd": 7.0,
+      "currency_base": "USD",
+      "currency_quote": "JPY",
+      "currency_signs": {
+        "USD": 1,
+        "JPY": -1
+      },
+      "session_window_gst": {
+        "start": "04:00",
+        "end": "20:00",
+        "label": "Tokyo/London/NY"
+      },
+      "macro_lenses": ["JP_BOJ_CARRY"],
+      "calendar_currencies": ["JPY", "USD"],
+      "intervention_ceiling": 162.0,
+      "cron_minute_offset": 9
+    },
+    "GBPUSD": {
+      "canonical": "GBPUSD",
+      "broker_symbol": "GBPUSD.sd",
+      "alias": "gu",
+      "enabled": false,
+      "role": "CONVERSION_CROSS",
+      "style_bias": "CONVERSION_CROSS",
+      "digits": 5,
+      "pip_size": 0.0001,
+      "min_ladder_pips": 15.0,
+      "round_handle_steps": [0.005, 0.01],
+      "max_spread_pips": 3.5,
+      "commission_per_lot_usd": null,
+      "currency_base": "GBP",
+      "currency_quote": "USD",
+      "currency_signs": {
+        "GBP": 1,
+        "USD": -1
+      },
+      "session_window_gst": {
+        "start": "11:00",
+        "end": "20:00",
+        "label": "London/NY"
+      },
+      "macro_lenses": [],
+      "calendar_currencies": ["GBP", "USD"]
+    }
+  },
+  "intermarket_feeds": {
+    "NDX": {
+      "source_priority": ["MT5", "YAHOO"],
+      "broker_symbol": "UT100Roll",
+      "yahoo_symbol": "^NDX",
+      "stale_on_fallback": true
+    },
+    "VIX": {
+      "source_priority": ["MT5", "YAHOO"],
+      "broker_symbol": "VIXRoll",
+      "yahoo_symbol": "^VIX",
+      "stale_on_fallback": true
+    },
+    "WTI": {
+      "source_priority": ["MT5", "YAHOO"],
+      "broker_symbol": "USOILRoll",
+      "yahoo_symbol": "CL=F",
+      "stale_on_fallback": true
+    },
+    "DXY": {
+      "source_priority": ["YAHOO"],
+      "broker_symbol": null,
+      "yahoo_symbol": "DX-Y.NYB",
+      "stale_on_fallback": true
+    },
+    "US10Y": {
+      "source_priority": ["YAHOO"],
+      "broker_symbol": null,
+      "yahoo_symbol": "^TNX",
+      "stale_on_fallback": true
+    },
+    "US02Y": {
+      "source_priority": ["SEARCH_MACRO_LENS"],
+      "broker_symbol": null,
+      "yahoo_symbol": null,
+      "stale_on_fallback": true
+    },
+    "DE10Y": {
+      "source_priority": ["SEARCH_MACRO_LENS"],
+      "broker_symbol": null,
+      "yahoo_symbol": null,
+      "stale_on_fallback": true
+    },
+    "JP10Y": {
+      "source_priority": ["SEARCH_MACRO_LENS"],
+      "broker_symbol": null,
+      "yahoo_symbol": null,
+      "stale_on_fallback": true
+    }
+  }
+}
